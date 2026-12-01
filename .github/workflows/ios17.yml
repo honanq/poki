@@ -1,0 +1,47 @@
+# Poki for an iPhone on iOS 17.1 or later: the normal IPA build, with PiSwift patched for iOS 17
+# (native/ios-app/scripts/prepare-piswift-ios17.py) and project-base.yml's iOS 17 deployment target.
+name: iOS 17 IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios17-compat]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios17-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: PiSwift for iOS 17
+        run: python3 native/ios-app/scripts/prepare-piswift-ios17.py
+      - id: build
+        uses: ./.github/actions/build-ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Poki-ios17-unsigned
+          path: out/
+          if-no-files-found: error
+      - if: steps.build.outputs.rust-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/launcher/target
+          key: ${{ steps.build.outputs.rust-key }}
+      - if: steps.build.outputs.codex-voice-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a
+            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a.sha256
+          key: ${{ steps.build.outputs.codex-voice-key }}

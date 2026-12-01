@@ -451,7 +451,7 @@ private struct SheetPresentationModifier: ViewModifier {
                 }
             }
         if isRegular {
-            base.presentationSizing(.fitted)
+            base.fittedSheetSizing()
         } else {
             base
                 .presentationDetents([.fraction(0.85), .large])

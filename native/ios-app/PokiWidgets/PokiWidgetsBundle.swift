@@ -9,7 +9,7 @@ import WidgetKit
 struct PokiWidgetsBundle: WidgetBundle {
     var body: some Widget {
         PokiLiveActivity()
-        TalkToPokiControl()
+        if #available(iOS 18, *) { TalkToPokiControl() }
     }
 }
 

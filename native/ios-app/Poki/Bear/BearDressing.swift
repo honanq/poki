@@ -91,7 +91,7 @@ final class BearDressing {
                     if indices.count == model.jointNames.count, let component = model.model {
                         let paints = Paint.materials(in: component, slot: slot)
                         skins.append(Skin(model: model, joints: indices, paints: paints))
-                        if let light { model.components.set(ImageBasedLightReceiverComponent(imageBasedLight: light)) }
+                        if #available(iOS 18, *), let light { model.components.set(ImageBasedLightReceiverComponent(imageBasedLight: light)) }
                     } else {
                         model.isEnabled = false
                     }
@@ -123,7 +123,7 @@ final class BearDressing {
         }
 
         func place(slot: BearOutfitSlot, amount: Float, incoming: Bool, opacity: Float) {
-            root.components.set(OpacityComponent(opacity: opacity))
+            if #available(iOS 18, *) { root.components.set(OpacityComponent(opacity: opacity)) }
             guard motion == .animated else { return }
             let anchor = SIMD3<Float>(0, slot == .headwear ? 1.13 : 0.57, 0)
             if slot == .headwear {
@@ -146,14 +146,18 @@ final class BearDressing {
     private let light: Entity?
     private var pending = false
 
-    init(names: [String], light: EnvironmentResource?) {
+    init(names: [String], light: Any?) {
         self.names = names
-        self.light = light.map { resource in
-            let source = Entity()
-            source.components.set(ImageBasedLightComponent(source: .single(resource), intensityExponent: 0.55))
-            return source
-        }
+        self.light = Self.lightSource(light)
         if let source = self.light { root.addChild(source) }
+    }
+
+    /// The entity that carries iOS 18's image based light; none before it.
+    private static func lightSource(_ light: Any?) -> Entity? {
+        guard #available(iOS 18, *), let resource = light as? EnvironmentResource else { return nil }
+        let source = Entity()
+        source.components.set(ImageBasedLightComponent(source: .single(resource), intensityExponent: 0.55))
+        return source
     }
 
     func wear(_ outfit: BearOutfitModels, colors: BearWornColors, motion: Motion, now: TimeInterval) -> Bool {
@@ -207,7 +211,7 @@ final class BearDressing {
                 piece.place(slot: slot, amount: spring, incoming: true, opacity: opacity)
                 pending = true
                 changed = true
-            } else if piece.root.components.has(OpacityComponent.self) {
+            } else if #available(iOS 18, *), piece.root.components.has(OpacityComponent.self) {
                 piece.root.transform = Transform()
                 piece.root.components.remove(OpacityComponent.self)
                 changed = true

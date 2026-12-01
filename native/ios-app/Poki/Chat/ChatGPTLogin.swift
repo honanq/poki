@@ -268,7 +268,7 @@ final class ChatGPTBrowserSession: NSObject, ASWebAuthenticationPresentationCont
     }
 
     func open(_ url: URL, onClose: @escaping @MainActor (Outcome) -> Void) throws {
-        let next = ASWebAuthenticationSession(url: url, callback: .customScheme(Self.callbackScheme)) { [weak self] callbackURL, error in
+        let next = ASWebAuthenticationSession(url: url, callbackURLScheme: Self.callbackScheme) { [weak self] callbackURL, error in
             let outcome = Self.outcome(callbackURL: callbackURL, error: error)
             Task { @MainActor in
                 guard let self, self.session != nil else { return }

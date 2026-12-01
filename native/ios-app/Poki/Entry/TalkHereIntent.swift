@@ -12,7 +12,7 @@ import UIKit
 /// with a Live Activity up: LiveActivityIntent lets this intent start one from the background. When
 /// Poki cannot talk yet (no voice set up, the first run, pairing, a task under way, no microphone
 /// permission) or the Live Activity does not start, Poki opens and Talk to Poki goes on from there.
-struct TalkHereIntent: AudioRecordingIntent, LiveActivityIntent, ForegroundContinuableIntent {
+struct TalkHereIntent: LiveActivityIntent, ForegroundContinuableIntent {
     static let title = LocalizedStringResource("Poki Anytime", table: "Entry")
     static let description = IntentDescription(LocalizedStringResource("Starts talking with Poki without leaving the app you’re in. Poki can see that app and work in it. Run it again to end the talk, or to send unconfirmed opening speech as text if voice couldn’t connect or disconnected.", table: "Entry"))
     static let openAppWhenRun = false
@@ -25,6 +25,14 @@ struct TalkHereIntent: AudioRecordingIntent, LiveActivityIntent, ForegroundConti
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        // iOS 17 has no AudioRecordingIntent, so no microphone in the background: Poki opens to talk.
+        guard #available(iOS 18, *) else {
+            return try await openPoki(LocalizedStringResource("Poki couldn’t capture the microphone in the background, so it opens to talk.", table: "Entry"))
+        }
+        // iOS 17 has no AudioRecordingIntent, so no microphone in the background: Poki opens to talk.
+        guard #available(iOS 18, *) else {
+            return try await openPoki(LocalizedStringResource("Open Poki to talk.", table: "Entry"))
+        }
         guard let app = AskPoki.app, let chat = AskPoki.chat else {
             return try await openPoki(LocalizedStringResource("Poki wasn’t ready. Try again in a moment.", table: "Entry"))
         }

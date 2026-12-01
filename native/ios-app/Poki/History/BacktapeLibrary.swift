@@ -802,7 +802,7 @@ struct BacktapeLibrary: View {
     @State private var target: String?
     /// Where each zoom's list stands. Set before a zoom, so the new list is laid out at its place
     /// from its first frame and nothing loads in after the move.
-    @State private var places: [BacktapeZoom: ScrollPosition] = [:]
+    @State private var places: [BacktapeZoom: PokiScrollPosition] = [:]
     /// The 10 minute row that is open to its details.
     @State private var expanded: String?
     @State private var pinched = false
@@ -895,7 +895,7 @@ struct BacktapeLibrary: View {
                 .padding(.bottom, 12)
                 }
             }
-            .scrollPosition(Binding(get: { places[zoom] ?? ScrollPosition(idType: String.self) }, set: { places[zoom] = $0 }))
+            .pokiScrollPosition(Binding(get: { places[zoom] ?? PokiScrollPosition(idType: String.self) }, set: { places[zoom] = $0 }))
             .softScrollEdges()
             .onAppear {
                 if let target { proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: point.y)) }
@@ -968,7 +968,7 @@ struct BacktapeLibrary: View {
         notes.focus = landing?.start
         expanded = nil
         if let landing {
-            places[next] = ScrollPosition(id: row(of: landing, in: next), anchor: UnitPoint(x: 0.5, y: point.y))
+            places[next] = PokiScrollPosition(id: row(of: landing, in: next), anchor: UnitPoint(x: 0.5, y: point.y))
         }
         zoomed = true
         withAnimation(.spring(duration: 0.46, bounce: 0.12)) { zoom = next }

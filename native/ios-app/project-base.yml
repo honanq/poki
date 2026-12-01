@@ -3,7 +3,7 @@ name: Poki
 options:
   bundleIdPrefix: nz.zheha.poki
   deploymentTarget:
-    iOS: "18.0"
+    iOS: "17.0"
   createIntermediateGroups: true
 packages:
   PokiCore:
@@ -14,9 +14,9 @@ packages:
     exactVersion: 155.0.0
   # pi (Mario Zechner's pi-mono agent loop and model providers), ported to Swift by Miguel de Icaza
   # (MIT). The chat's model loop is PiSwiftAgent; PiSwiftAI brings the providers and the ChatGPT login.
+  # v1.6.0 (13f157d), patched for iOS 17 by scripts/prepare-piswift-ios17.py before the build.
   PiSwift:
-    url: https://github.com/xibbon/PiSwift.git
-    revision: 13f157d78ec2eb1ed95d5623518ec92f8aaf7ef0 # v1.6.0
+    path: ../../build/ios17-deps/PiSwift
   # Apple's MLX language model library (MIT) and Hugging Face's tokenizers (Apache 2.0), for the
   # model the owner can download to this iPhone: it decides for skills and writes Screen
   # History's notes where Apple Intelligence is missing.

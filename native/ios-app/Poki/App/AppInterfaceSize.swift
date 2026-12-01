@@ -205,7 +205,7 @@ private struct InterfaceSizePreview: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .defaultScrollAnchor(.top, for: .initialOffset)
+            .pokiScrollAnchor(.top, .initialOffset, plainOn17: true)
         }
         .topBar {
             ChatTopBar(status: PokiStatus(.ready), home: false, busy: false,
