@@ -545,6 +545,10 @@ final class AppModel {
                 }
             }
         }
+        // Jailbreak: a tool call that finds the runner starting or failed asks the app to turn Poki on and probe pokiautod again.
+        if PokiJailbreak.active {
+            host.onRetry { [weak self] in Task { @MainActor in self?.prepareJailbreakAutomation() } }
+        }
         // Allow and Deny on the Live Activity run in this process and come straight here.
         ApprovalIntentBridge.install { [weak self] decision in
             guard let self else { return false }
@@ -753,7 +757,17 @@ final class AppModel {
 
     /// Mounting developer services does not enable Automation Mode. A probe-driven model already
     /// has the session the probe opened, so it starts no other.
+    /// Jailbreak backend: pokiautod needs no loopback, pairing or disk image. Turns Poki on, wakes a standing-by runner, or probes 127.0.0.1:8100 again when the last probe did not succeed.
+    func prepareJailbreakAutomation() {
+        guard PokiJailbreak.active else { return }
+        if !sessionOn { startSession(reconnectLocal: false) }
+        guard sessionOn else { return }
+        if runnerPaused { wakeRunner(asked: "a task is starting") }
+        else if !runner.isRunning { launchRunner() }
+    }
+
     func prepareForTask() {
+        if PokiJailbreak.active { prepareJailbreakAutomation(); return }
         guard automationPath == .inProcess, setup.loopback != .none, !probeDriven else { return }
         if !sessionOn {
             pendingPrepareForTask = true
@@ -1001,7 +1015,7 @@ final class AppModel {
         Task {
             await tunnel.refresh()
             await diskImage.ensureChecked()
-            if wantsOn, !sessionOn, pairingPath != nil, diskImage.hasFiles { startSession(reconnectLocal: false) }
+            if wantsOn, !sessionOn, PokiJailbreak.active || (pairingPath != nil && diskImage.hasFiles) { startSession(reconnectLocal: false) }
         }
     }
 
@@ -1235,7 +1249,7 @@ final class AppModel {
             return
         }
         if setup.loopback == .none {
-            if loopback.isWorking {
+            if loopback.isWorking || PokiJailbreak.active { // pokiautod needs no local connection
                 setup.loopback = .proxy
             } else {
                 problem = "Choose and enable a local connection first (Setup)."
@@ -1298,7 +1312,14 @@ final class AppModel {
         // the Mac (see `launchRunner`).
         let pairing = pairingPath ?? ""
         #else
-        guard let pairing = pairingPath else { problem = "Pair this iPhone first (Setup)."; return nil }
+        // The jailbreak backend (pokiautod) needs no pairing file.
+        let pairing: String
+        if Self.onSimulator {
+            pairing = pairingPath ?? ""
+        } else {
+            guard let path = pairingPath else { problem = "Pair this iPhone first (Setup)."; return nil }
+            pairing = path
+        }
         #endif
         // The chat's own model loop needs no relay; agents on a computer do.
         let relay = activeRelay
@@ -1483,7 +1504,8 @@ final class AppModel {
     #if targetEnvironment(simulator)
     static let onSimulator = true
     #else
-    static let onSimulator = FileManager.default.fileExists(atPath: "/var/mobile/Documents/wiki.qaq.poki/automation_token")
+    // True where no pairing file, disk image or loopback is needed: a simulator, or a jailbroken iPhone whose pokiautod answers on 127.0.0.1:8100.
+    static let onSimulator = PokiJailbreak.active
     #endif
 
     private func launchRunner() {
@@ -1497,6 +1519,15 @@ final class AppModel {
         }
         return
         #else
+        if Self.onSimulator {
+            // Jailbreak: pokiautod answers the runner's routes on 127.0.0.1:8100 and drives the phone through icli.
+            Task { [weak self] in
+                let up = await RunnerProbe.answers()
+                self?.runnerChanged(up ? RunnerStatus(state: "running") :
+                    RunnerStatus(state: "failed", detail: "pokiautod is not answering on 127.0.0.1:8100", fix: "Install the Poki Automation package and respring, then turn Poki on again"))
+            }
+            return
+        }
         guard let launcherConfig else { return }
         recoverAutomationLoopback()
         do {
@@ -1978,7 +2009,7 @@ final class AppModel {
             return .awaitingAutomationAuthorization("iOS is waiting for the owner to enter the passcode in the system prompt on the iPhone. The Live Activity asks them. Continue the task once automation is ready")
         }
         let preLaunch = ["connecting", "pairing", "tunnel", "waiting_network", "standby", "idle"].contains(status.state)
-        if preLaunch, !loopback.isWorking, loopback.state != .checking || status.state == "waiting_network" {
+        if preLaunch, !PokiJailbreak.active, !loopback.isWorking, loopback.state != .checking || status.state == "waiting_network" {
             if loopback.cellularRefused {
                 let since = loopback.droppedAt.map { " since \(Self.clock.string(from: $0))" } ?? ""
                 return .starting(cellularNeedsWiFi

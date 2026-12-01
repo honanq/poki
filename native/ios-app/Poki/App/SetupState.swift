@@ -107,7 +107,11 @@ enum SetupStep: String, CaseIterable, Identifiable {
     /// Poki automates the phone itself (ESP-152): step text names Poki, not Poki Runner.
     static var inProcess: Bool { AutomationPath.current == .inProcess }
 
-    static var shown: [SetupStep] { AutomationPath.current == .inProcess ? allCases.filter { $0 != .runner } : Array(allCases) }
+    static var shown: [SetupStep] {
+        // A jailbroken iPhone needs no runner, loopback, pairing or Developer Mode step: pokiautod does the work.
+        if PokiJailbreak.active { return [.background] }
+        return AutomationPath.current == .inProcess ? allCases.filter { $0 != .runner } : Array(allCases)
+    }
 
     /// Pairing on the phone itself (Settings > Privacy & Security > Developer Mode > Pair) exists from
     /// iOS 27. Earlier versions get their pairing file from a computer (Poki Setup), by AirDrop, a

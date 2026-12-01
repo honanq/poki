@@ -6,7 +6,7 @@ INSTALL_TARGET_PROCESSES = pokiautod
 include $(THEOS)/makefiles/common.mk
 
 TOOL_NAME = pokiautod
-pokiautod_FILES = main.m PKHTTPServer.m PKRoutes.m
+pokiautod_FILES = main.m PKHTTPServer.m PKIcli.m PKRoutes.m PKInput.m PKTranslate.m
 pokiautod_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
 pokiautod_FRAMEWORKS = Foundation
 pokiautod_INSTALL_PATH = /usr/libexec

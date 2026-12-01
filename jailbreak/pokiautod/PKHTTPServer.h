@@ -1,6 +1,6 @@
 #import <Foundation/Foundation.h>
 
 @interface PKHTTPServer : NSObject
-- (instancetype)initWithPort:(int)port token:(NSString *)token;
+- (instancetype)initWithPort:(int)port;
 - (BOOL)start;
 @end
