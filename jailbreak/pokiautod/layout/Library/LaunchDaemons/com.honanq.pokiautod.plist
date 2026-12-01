@@ -6,8 +6,12 @@
   <string>com.honanq.pokiautod</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/libexec/pokiautod</string>
+    <string>/var/jb/usr/libexec/pokiautod</string>
   </array>
+  <key>StandardOutPath</key>
+  <string>/var/mobile/Documents/wiki.qaq.poki/pokiautod.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/mobile/Documents/wiki.qaq.poki/pokiautod.log</string>
   <key>UserName</key>
   <string>mobile</string>
   <key>RunAtLoad</key>

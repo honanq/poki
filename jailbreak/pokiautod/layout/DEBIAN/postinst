@@ -1,5 +1,19 @@
 #!/bin/bash
 
-launchctl load /Library/LaunchDaemons/com.honanq.pokiautod.plist 2>/dev/null || true
+# 确保数据目录存在
+mkdir -p /var/mobile/Documents/wiki.qaq.poki
+chown mobile:mobile /var/mobile/Documents/wiki.qaq.poki
+chmod 755 /var/mobile/Documents/wiki.qaq.poki
+
+# 加载守护进程
+launchctl load -w /Library/LaunchDaemons/com.honanq.pokiautod.plist 2>&1 | tee -a /var/mobile/Documents/wiki.qaq.poki/install.log
+
+# 等待并验证
+sleep 2
+if launchctl list | grep -q com.honanq.pokiautod; then
+    echo "pokiautod loaded successfully" >> /var/mobile/Documents/wiki.qaq.poki/install.log
+else
+    echo "Failed to load pokiautod" >> /var/mobile/Documents/wiki.qaq.poki/install.log
+fi
 
 exit 0
