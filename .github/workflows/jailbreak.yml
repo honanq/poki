@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   deb:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 40
     env:
       THEOS: ${{ github.workspace }}/theos
