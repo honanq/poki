@@ -1,4 +1,6 @@
 #import "PKRoutes.h"
+#import <spawn.h>
+#import <sys/wait.h>
 
 @implementation PKRoutes
 
@@ -162,7 +164,7 @@
     // 转成 touch-sequence
     NSMutableArray *events = [NSMutableArray array];
     NSString *phase = nil;
-    double x = 0, y = 0, t = 0;
+    double x = 0, y = 0;
     
     for (NSDictionary *step in steps) {
         NSString *type = step[@"type"];
@@ -170,7 +172,6 @@
             x = [step[@"x"] doubleValue];
             y = [step[@"y"] doubleValue];
             double duration = [step[@"duration"] doubleValue] / 1000.0;
-            t += duration;
             if (phase) {
                 [events addObject:@{@"phase": @"move", @"x": @(x), @"y": @(y), @"delay_ms": @(duration * 1000)}];
             }
@@ -182,7 +183,6 @@
             phase = nil;
         } else if ([type isEqualToString:@"pause"]) {
             double duration = [step[@"duration"] doubleValue] / 1000.0;
-            t += duration;
             if (phase && events.count > 0) {
                 NSMutableDictionary *last = [events.lastObject mutableCopy];
                 last[@"delay_ms"] = @([last[@"delay_ms"] doubleValue] + duration * 1000);
@@ -261,18 +261,48 @@
 }
 
 + (NSDictionary *)runIcli:(NSArray<NSString *> *)args {
-    NSTask *task = [[NSTask alloc] init];
-    task.launchPath = @"/usr/bin/icli";
-    task.arguments = args;
+    // 使用 posix_spawn（iOS 上 NSTask 不可用）
+    NSMutableArray *argv = [NSMutableArray arrayWithObject:@"icli"];
+    [argv addObjectsFromArray:args];
     
-    NSPipe *pipe = [NSPipe pipe];
-    task.standardOutput = pipe;
-    task.standardError = pipe;
+    const char **cargv = malloc(sizeof(char *) * (argv.count + 1));
+    for (NSUInteger i = 0; i < argv.count; i++) {
+        cargv[i] = [argv[i] UTF8String];
+    }
+    cargv[argv.count] = NULL;
     
-    [task launch];
-    [task waitUntilExit];
+    int pipefd[2];
+    pipe(pipefd);
     
-    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+    
+    pid_t pid;
+    int status = posix_spawn(&pid, "/usr/bin/icli", &actions, NULL, (char *const *)cargv, NULL);
+    posix_spawn_file_actions_destroy(&actions);
+    free(cargv);
+    
+    close(pipefd[1]);
+    
+    if (status != 0) {
+        close(pipefd[0]);
+        return @{};
+    }
+    
+    NSMutableData *data = [NSMutableData data];
+    char buffer[4096];
+    ssize_t n;
+    while ((n = read(pipefd[0], buffer, sizeof(buffer))) > 0) {
+        [data appendBytes:buffer length:n];
+    }
+    close(pipefd[0]);
+    
+    waitpid(pid, NULL, 0);
+    
     if (data.length == 0) return @{};
     
     NSDictionary *result = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
