@@ -206,8 +206,14 @@ final class BearWardrobe {
         guard let piece = outfit?.piece(slot) else { return nil }
         let key = piece.asset as NSString
         if let model = models.object(forKey: key) { return model }
-        guard let url = Bundle.main.url(forResource: "BearOutfit-\(piece.asset)", withExtension: "usdz"),
-              let model = try? await Entity(contentsOf: url) else { return nil }
+        guard let url = Bundle.main.url(forResource: "BearOutfit-\(piece.asset)", withExtension: "usdz") else { return nil }
+        let loaded: Entity?
+        if #available(iOS 18, *) {
+            loaded = try? await Entity(contentsOf: url)
+        } else {
+            loaded = try? Entity.load(contentsOf: url)
+        }
+        guard let model = loaded else { return nil }
         models.setObject(model, forKey: key)
         return model
     }

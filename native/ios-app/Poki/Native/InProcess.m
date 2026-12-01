@@ -577,6 +577,15 @@ static BOOL PKInstanceSignature(Class cls, SEL selector, const char *result, NSA
 @end
 
 @implementation PKOutcome
+#if POKI_JAILBREAK
++ (instancetype)jailbreakOutcomeWithDelivery:(PKDelivery)delivery code:(NSString *)code
+                                     detail:(NSString *)detail seconds:(double)seconds generation:(uint64_t)generation {
+    PKOutcome *outcome = [self delivery:delivery code:code detail:detail];
+    outcome.seconds = seconds;
+    outcome.generation = generation;
+    return outcome;
+}
+#endif
 + (instancetype)delivery:(PKDelivery)delivery code:(NSString *)code detail:(NSString *)detail {
     PKOutcome *o = [self new];
     o.delivery = delivery;
@@ -1083,7 +1092,15 @@ static NSInteger PKWorkspaceAppearanceOrder(NSArray<NSData *> *current, NSArray<
 + (instancetype)shared {
     static PKInProcess *shared;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ shared = [PKInProcess new]; });
+    dispatch_once(&once, ^{
+#if POKI_JAILBREAK
+        Class backend = NSClassFromString(@"PKJailbreakInProcess");
+        NSCAssert(backend && [backend isSubclassOfClass:PKInProcess.class], @"Missing jailbreak automation backend");
+        shared = [backend new];
+#else
+        shared = [PKInProcess new];
+#endif
+    });
     return shared;
 }
 

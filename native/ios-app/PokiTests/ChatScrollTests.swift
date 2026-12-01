@@ -442,7 +442,7 @@ final class ChatScrollTests: XCTestCase {
     }
 
     private static func frame(offset: CGFloat, top: CGFloat = 0, content: CGFloat, visible: CGFloat) -> ChatFollow.Frame {
-        ChatFollow.Frame(ScrollGeometry(
+        ChatFollow.Frame(PokiScrollGeometry(
             contentOffset: CGPoint(x: 0, y: offset),
             contentSize: CGSize(width: 400, height: content),
             contentInsets: EdgeInsets(top: top, leading: 0, bottom: 0, trailing: 0),

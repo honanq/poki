@@ -25,7 +25,7 @@ struct UpdateFinishView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .defaultScrollAnchor(.center, for: .alignment)
+        .pokiDefaultScrollAnchor(.center, for: .alignment)
         .background(Color(uiColor: .systemBackground).ignoresSafeArea())
     }
 }

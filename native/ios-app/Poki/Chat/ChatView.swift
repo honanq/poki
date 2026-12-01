@@ -421,7 +421,7 @@ extension View {
 
     /// Marks the bear Poki's profile zooms out of.
     @ViewBuilder func profileSource(_ namespace: Namespace.ID?, id: String = "poki") -> some View {
-        if let namespace { matchedTransitionSource(id: id, in: namespace) } else { self }
+        if #available(iOS 18, *), let namespace { matchedTransitionSource(id: id, in: namespace) } else { self }
     }
 }
 
@@ -703,7 +703,7 @@ struct ChatTranscript<Footer: View>: View {
     /// wait until the page has changed (600 ms, ESP-376).
     private var opening: Bool { rise != nil && entries.count <= 2 }
 
-    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var position = PokiScrollPosition(edge: .bottom)
     @State private var follow = ChatFollow.newest
 
     private var tracksScroll: Bool { !entries.isEmpty || typing || canRetry || live || Footer.self != EmptyView.self }
@@ -743,26 +743,30 @@ struct ChatTranscript<Footer: View>: View {
         }
         // Opens at the newest message; a short chat starts under the top bar, as the boards draw it
         // (ESP-376). A frame fixed to the screen's height here cut off everything above it.
-        .scrollPosition($position)
+        .pokiScrollPosition($position)
         // No vertical scroll bar: dragging the drawer open and back moves the whole chat, and the bar
         // the drag's vertical part showed could stay on the screen as a grey line over the messages.
         // The newest button below brings you back down.
         .scrollIndicators(.hidden, axes: .vertical)
         .defaultScrollAnchor(.bottom)
-        .defaultScrollAnchor(.top, for: .alignment)
+        .pokiDefaultScrollAnchor(.top, for: .alignment)
         // At the newest message, every reply, step, card and keyboard keeps it in view; read back and
         // nothing moves under you (ESP-468). The bottom anchor alone did neither: a new conversation,
         // still shorter than the screen, stayed at its top while the keyboard and the approval card
         // covered its task card, and a reader further up was dragged down by every reply.
-        .defaultScrollAnchor(tracksScroll && follow != .reading ? .bottom : nil, for: .sizeChanges)
-        .onScrollGeometryChange(for: ChatFollow.Frame.self, of: ChatFollow.Frame.init) { old, new in
+        .pokiDefaultScrollAnchor(tracksScroll && follow != .reading ? .bottom : nil, for: .sizeChanges)
+        .pokiOnScrollGeometryChange(for: ChatFollow.Frame.self, of: ChatFollow.Frame.init) { old, new in
             guard tracksScroll else { return }
+            if #unavailable(iOS 18), old == new, follow == .newest {
+                position.scrollTo(edge: .bottom)
+                return
+            }
             let next = follow.after(old, new)
             follow = next.follow
             if next.scroll { position.scrollTo(edge: .bottom) }
         }
         // Your finger stops the chat on its way down to the newest: from there on you are reading.
-        .onScrollPhaseChange { _, phase, context in
+        .pokiOnScrollPhaseChange { _, phase, context in
             guard tracksScroll else { return }
             if phase == .interacting, follow == .reaching, !ChatFollow.Frame(context.geometry).atEnd { follow = .reading }
         }
@@ -974,7 +978,7 @@ enum ChatFollow: Equatable {
         var content: CGFloat
         var visible: CGFloat
 
-        init(_ geometry: ScrollGeometry) {
+        init(_ geometry: PokiScrollGeometry) {
             offset = geometry.contentOffset.y
             top = geometry.contentInsets.top
             content = geometry.contentSize.height

@@ -13,6 +13,7 @@ import UIKit
 /// - PokiBear-light.png: the environment light used to colour the bear.
 @MainActor
 @Observable
+@available(iOS 18, *)
 final class BearModel {
     static let shared = BearModel()
 
@@ -232,6 +233,7 @@ struct BearPlayback {
 /// Fades the white eye pads and hides the highlights as the eyes shut, using the original mesh.
 /// Never regenerates the skinned mesh (which triggers a CoreRE assertion on physical iOS 27.0).
 @MainActor
+@available(iOS 18, *)
 private struct EyePads {
     static let shutting: Float = 0.75
 
@@ -296,6 +298,7 @@ private struct EyePads {
 
 /// Keeps the mouth expressions aligned with the bear's skinned head.
 @MainActor
+@available(iOS 18, *)
 private struct BearExpressionOverlay {
     private struct Part {
         let face: BearFace
@@ -387,6 +390,23 @@ extension EnvironmentValues {
 }
 
 struct ModelBear<Flat: View>: View {
+    var act: BearAct?
+    var side: CGFloat
+    var live = true
+    var pokes = 0
+    @ViewBuilder var flat: () -> Flat
+
+    var body: some View {
+        if #available(iOS 18, *) {
+            ModernModelBear(act: act, side: side, live: live, pokes: pokes, flat: flat)
+        } else {
+            flat()
+        }
+    }
+}
+
+@available(iOS 18, *)
+private struct ModernModelBear<Flat: View>: View {
     private struct DressResponse {
         var x: CGFloat = 1
         var y: CGFloat = 1
@@ -500,6 +520,7 @@ struct ModelBear<Flat: View>: View {
     }
 }
 
+@available(iOS 18, *)
 private struct LiveBear: UIViewRepresentable {
     let loaded: BearModel.Loaded
     let pixels: Int
@@ -528,6 +549,7 @@ private struct LiveBear: UIViewRepresentable {
 }
 
 @MainActor
+@available(iOS 18, *)
 final class BearHandle {
     fileprivate weak var canvas: BearCanvas?
 
@@ -535,6 +557,7 @@ final class BearHandle {
 }
 
 /// Draws the skinned bear into a transparent Metal layer.
+@available(iOS 18, *)
 private final class BearCanvas: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
@@ -906,6 +929,7 @@ private final class BearCanvas: UIView {
     }
 }
 
+@available(iOS 18, *)
 private final class Ticker {
     weak var canvas: BearCanvas?
     init(_ canvas: BearCanvas) { self.canvas = canvas }

@@ -226,6 +226,7 @@ struct ScreenHistorySettingsView: View {
                     SettingsRow(title: "Screen History", symbol: "rectangle.stack")
                 }
                 .accessibilityIdentifier("screenHistory.enabled")
+                .disabled(PokiJailbreakBuild.enabled)
                 .alert("Set Up the Shortcut First", isPresented: $needsShortcut) {
                     Button("OK", role: .cancel) {}
                 } message: {
@@ -238,7 +239,11 @@ struct ScreenHistorySettingsView: View {
                 }
             } footer: {
                 Group {
-                    Text("Poki saves screen text on this iPhone, except password fields and apps you exclude. It pauses while the iPhone is locked. When Poki or an agent searches your history, the matching text goes to your AI provider or that agent.")
+                    if PokiJailbreakBuild.enabled {
+                        Text("Background Screen History is not available in this iOS 17 compatibility build. It uses a different developer service. Reading the screen during a phone task still uses the jailbreak backend.")
+                    } else {
+                        Text("Poki saves screen text on this iPhone, except password fields and apps you exclude. It pauses while the iPhone is locked. When Poki or an agent searches your history, the matching text goes to your AI provider or that agent.")
+                    }
                 }
                 .settingsFooter()
             }

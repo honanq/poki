@@ -1,0 +1,117 @@
+name: iOS 17 Jailbreak Compatibility
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/ios-17-1-jailbreak]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios17-jailbreak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '17.0'
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check compiler and tools
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v rg >/dev/null || brew install ripgrep
+          command -v xcodegen >/dev/null || brew install xcodegen
+          command -v ldid >/dev/null || brew install ldid
+          command -v dpkg-deb >/dev/null || brew install dpkg
+          METAL="$(xcrun metal --version 2>&1 || true)"
+          if printf '%s\n' "$METAL" | rg -q 'missing Metal Toolchain|unable to find utility'; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+      - name: Compatibility preparation checks
+        run: |
+          python3 -m unittest discover -s native/ios-app/scripts -p 'test_prepare_ios17_dependencies.py' -v
+          python3 native/ios-app/scripts/prepare-ios17-project.py
+          python3 native/ios-app/scripts/check-ios17-compat.py
+      - id: rust
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/launcher/target
+          key: ios17-launcher-v1-${{ hashFiles('native/launcher/src/**', 'native/launcher/include/**', 'native/launcher/Cargo.*', 'native/launcher/fetch-idevice.sh', 'native/patches/**', 'desktop/core/src/**', 'desktop/core/Cargo.*') }}
+      - name: Build device launcher library
+        if: steps.rust.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          native/launcher/fetch-idevice.sh
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          cargo build --release --locked --target aarch64-apple-ios --manifest-path native/launcher/Cargo.toml
+      - if: steps.rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/launcher/target
+          key: ${{ steps.rust.outputs.cache-primary-key }}
+      - id: voice
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a
+            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a.sha256
+          key: ios17-voice-v1-${{ hashFiles('native/codex-voice/build.sh', 'native/codex-voice/Cargo.toml', 'native/codex-voice/src/**', 'native/codex-voice/poki_codex_voice.h') }}
+      - name: Build device voice library
+        if: steps.voice.outputs.cache-hit != 'true'
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          native/codex-voice/build.sh build aarch64-apple-ios
+      - if: steps.voice.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a
+            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a.sha256
+          key: ${{ steps.voice.outputs.cache-primary-key }}
+      - name: Generate app assets and project
+        run: |
+          native/ios-app/scripts/make-assets.sh
+          xcodegen generate --spec native/ios-app/project-ios17.generated.yml
+          LOCK=native/ios-app/PokiJailbreak.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          mkdir -p "$LOCK"
+          cp native/ios-app/Poki.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$LOCK/Package.resolved"
+      - name: Compile for iOS 17 and package
+        run: |
+          set -euo pipefail
+          mkdir -p build out
+          VERSION="$(tr -d ' \n' < native/ios-app/VERSION)"
+          xcodebuild build -project native/ios-app/PokiJailbreak.xcodeproj -scheme Poki \
+            -configuration Release -destination generic/platform=iOS \
+            -derivedDataPath build/app-ios17 CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO ARCHS=arm64 \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            2>&1 | tee build/ios17-build.log | rg --line-buffered 'error:|warning:.*only available|BUILD (SUCCEEDED|FAILED)|^=== BUILD TARGET|^PhaseScriptExecution |^SwiftDriver |^Ld '
+          python3 native/ios-app/scripts/package-ios17-jailbreak.py \
+            build/app-ios17/Build/Products/Release-iphoneos/Poki.app out
+          cp native/ios-app/compat/README.zh-CN.md out/INSTALL.zh-CN.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Poki-ios17-${{ github.run_number }}
+          path: |
+            out/
+            build/ios17-build.log
+          if-no-files-found: warn
+          retention-days: 14

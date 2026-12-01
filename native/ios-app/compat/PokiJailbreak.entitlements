@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Automation groups adapted from Apelin's MIT-licensed apelin-diagnostics profile.
+     No root, keybag, arbitrary task ports, package install, reboot or log privileges. -->
+<plist version="1.0"><dict>
+    <key>application-identifier</key><string>nz.zheha.poki.ios17</string>
+    <key>com.apple.application-identifier</key><string>nz.zheha.poki.ios17</string>
+    <key>keychain-access-groups</key><array><string>nz.zheha.poki.ios17</string></array>
+    <key>com.apple.security.application-groups</key><array><string>group.nz.zheha.poki.ios17</string></array>
+    <key>platform-application</key><true/>
+    <key>proc_info-allow</key><true/>
+    <key>com.apple.private.usernotifications.bundle-identifiers</key><array><string>nz.zheha.poki.ios17</string></array>
+    <key>com.apple.private.security.no-sandbox</key><true/>
+    <key>com.apple.private.security.storage.AppBundles</key><true/>
+    <key>com.apple.private.coreservices.canmaplsdatabase</key><true/>
+    <key>com.apple.private.coreservices.lsaw</key><true/>
+    <key>com.apple.frontboard.launchapplications</key><true/>
+    <key>com.apple.springboard.launchapplications</key><true/>
+    <key>com.apple.backboardd.launchapplications</key><true/>
+    <key>com.apple.private.accessibility.inspection</key><true/>
+    <key>com.apple.accessibility.api</key><true/>
+    <key>com.apple.private.accessibility.look-me-up-setup</key><true/>
+    <key>com.apple.private.hid.client.event-dispatch</key><true/>
+    <key>com.apple.hid.manager.user-access-device</key><true/>
+    <key>com.apple.backboard.client</key><true/>
+    <key>com.apple.QuartzCore.global-capture</key><true/>
+    <key>com.apple.QuartzCore.displayable-context</key><true/>
+    <key>com.apple.QuartzCore.secure-mode</key><true/>
+    <key>com.apple.private.allow-explicit-graphics-priority</key><true/>
+    <key>com.apple.private.IOSurface.protected-access</key><true/>
+    <key>com.apple.security.iokit-user-client-class</key><array>
+        <string>IOSurfaceRootUserClient</string><string>IOSurfaceAcceleratorClient</string>
+        <string>IOMobileFramebufferUserClient</string><string>AppleJPEGDriverUserClient</string>
+        <string>IOHIDLibUserClient</string><string>IOHIDEventServiceFastPathUserClient</string>
+        <string>AGXCommandQueue</string><string>AGXDevice</string><string>AGXDeviceUserClient</string>
+        <string>AGXSharedUserClient</string><string>AGXGLContext</string>
+        <string>IOAccelerator</string><string>IOAccelContext</string><string>IOAccelContext2</string>
+        <string>IOAccelDevice</string><string>IOAccelDevice2</string><string>IOAccelSharedUserClient</string>
+        <string>IOAccelSharedUserClient2</string><string>IOAccelSubmitter2</string><string>IOGPUDeviceUserClient</string>
+    </array>
+</dict></plist>

@@ -10,7 +10,7 @@ enum AutomationPath: String, CaseIterable, Identifiable {
     case runner
     case inProcess = "in-process"
     var id: String { rawValue }
-    static let current: AutomationPath = UserDefaults.standard.string(forKey: "automationPath").flatMap(AutomationPath.init(rawValue:)) ?? .inProcess
+    static let current: AutomationPath = PokiJailbreakBuild.enabled ? .inProcess : UserDefaults.standard.string(forKey: "automationPath").flatMap(AutomationPath.init(rawValue:)) ?? .inProcess
 }
 
 /// Poki's own automation session as AppModel drives it: `PKInProcess`, or a fake in tests.

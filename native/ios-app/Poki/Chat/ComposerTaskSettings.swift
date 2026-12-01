@@ -52,7 +52,7 @@ struct ComposerTaskSettings: View {
                 modelOptions
                 approvalOptions
             }
-            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            .pokiOnScrollGeometryChange(for: CGFloat.self) { geometry in
                 ceil(geometry.contentSize.height + geometry.contentInsets.top)
             } action: { _, height in
                 if height > 0 { contentHeight = height }

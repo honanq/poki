@@ -182,9 +182,13 @@ struct LightMesh {
     }
 
     /// The mesh as the system draws it, at time `t`.
-    func gradient(at t: TimeInterval, drift: Double, dark: Bool) -> MeshGradient {
-        MeshGradient(width: Self.columns, height: rows.count, points: points(at: t, drift: drift, dark: dark),
-                     colors: (dark ? self.dark : light).map { Color(hex: $0) }, smoothsColors: true, colorSpace: .perceptual)
+    @ViewBuilder func gradient(at t: TimeInterval, drift: Double, dark: Bool) -> some View {
+        if #available(iOS 18, *) {
+            MeshGradient(width: Self.columns, height: rows.count, points: points(at: t, drift: drift, dark: dark),
+                         colors: (dark ? self.dark : light).map { Color(hex: $0) }, smoothsColors: true, colorSpace: .perceptual)
+        } else {
+            LinearGradient(colors: stride(from: 0, to: light.count, by: Self.columns).map { Color(hex: (dark ? self.dark : light)[$0]) }, startPoint: .top, endPoint: .bottom)
+        }
     }
 
     /// How strongly the mesh shows at time `t`: 1 at rest, down to 1 - 2 × `glow` at full drift.

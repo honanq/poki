@@ -57,7 +57,7 @@ struct PokiApp: App {
         // A memory backup Poki Setup put back (Documents/AgentBackup) is merged in off the main thread.
         Self.scheduleStartupWork()
         // The three-dimensional bear loads while the app starts, to be there when Poki's picture first shows.
-        BearModel.shared.load()
+        if #available(iOS 18, *) { BearModel.shared.load() }
         let model = AppModel()
         // Started by iOS in the background (a change of place, a shortcut) with Screen History on:
         // reading starts without waiting for Poki to be opened.
@@ -297,7 +297,7 @@ struct RootView: View {
                 profilePage
             }
             .sheet(isPresented: Binding(get: { detailsOpen && showsSidebar }, set: { detailsOpen = $0 })) {
-                profilePage.presentationSizing(.page).presentationDragIndicator(.visible)
+                profilePage.pokiPresentationSizing(.page).presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $signingInForVoice, onDismiss: {
                 if resumeVoiceAfterSignIn {
@@ -363,7 +363,7 @@ struct RootView: View {
                 WhatsNew.markSeen()
                 whatsNewOpen = false
             }
-            .presentationSizing(.page)
+            .pokiPresentationSizing(.page)
             .presentationDragIndicator(.visible)
         }
         .onChange(of: curtain) { _, stillUp in

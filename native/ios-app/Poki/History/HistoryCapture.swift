@@ -89,7 +89,7 @@ final class HistoryCapture: ObservableObject {
     // MARK: Settings (kept in UserDefaults)
 
     nonisolated static let enabledKey = "history.recordingEnabled"
-    nonisolated static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    nonisolated static var isEnabled: Bool { !PokiJailbreakBuild.enabled && UserDefaults.standard.bool(forKey: enabledKey) }
     nonisolated private static let queryLease = HistoryQueryPermissionLease()
     nonisolated static var accessRevision: UInt64 { queryLease.revision }
     nonisolated static var agentQueryRevision: UInt64? {
@@ -117,6 +117,7 @@ final class HistoryCapture: ObservableObject {
 
     @Published var enabled: Bool {
         didSet {
+            if PokiJailbreakBuild.enabled, enabled { enabled = false; return }
             guard oldValue != enabled else { return }
             Self.queryLease.setEnabled(enabled)
             save(enabled, Self.enabledKey)
@@ -334,7 +335,7 @@ final class HistoryCapture: ObservableObject {
             // HistoryLock can initialize the query lease before capture starts.
             Self.queryLease.setEnabled(legacyEnabled)
         }
-        enabled = defaults.bool(forKey: Self.enabledKey)
+        enabled = !PokiJailbreakBuild.enabled && defaults.bool(forKey: Self.enabledKey)
         listMode = ListMode(rawValue: defaults.string(forKey: "history.listMode") ?? "") ?? .exclude
         // Poki's own screens and the suggested apps are left out from the start.
         excluded = defaults.stringArray(forKey: "history.excluded") ?? [Bundle.main.bundleIdentifier ?? "nz.zheha.poki"] + Self.suggested
@@ -499,7 +500,7 @@ final class HistoryCapture: ObservableObject {
     /// Reads once after `waitSeconds`, or looks every `interval` seconds for `minutes`, or with `always`
     /// until the iPhone locks or the owner stops it (the collector starts it again after a lock).
     func start(minutes: Int? = nil, always: Bool = false, model: AppModel) {
-        guard !isRunning else { return }
+        guard !PokiJailbreakBuild.enabled, !isRunning else { return }
         if !enabled { enabled = true }
         watchLock()
         // A run with no end waits for the connection or an agent's task like any run under way.

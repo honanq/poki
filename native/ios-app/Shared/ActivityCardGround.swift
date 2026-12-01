@@ -88,8 +88,10 @@ struct CardArt: View {
             let radius = CardSkin.haloRadius * bearSide * GlowFalloff.reach
             ZStack {
                 LinearGradient(stops: skin.across, startPoint: .leading, endPoint: .trailing)
-                MeshGradient(width: CardSkin.across.count, height: skin.rows.count, points: skin.points, colors: skin.colours,
-                             smoothsColors: true, colorSpace: .perceptual)
+                if #available(iOS 18, *) {
+                    MeshGradient(width: CardSkin.across.count, height: skin.rows.count, points: skin.points, colors: skin.colours,
+                                 smoothsColors: true, colorSpace: .perceptual)
+                }
                 EllipticalGradient(stops: GlowFalloff.stops(Color(hex: skin.halo.colour), strength: skin.halo.strength),
                                    center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
                     .frame(width: radius * 2, height: radius * 2)

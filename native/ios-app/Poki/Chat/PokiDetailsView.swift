@@ -1071,7 +1071,7 @@ struct AboutSettingsView: View {
         .sheet(isPresented: Binding(get: { showsWhatsNew && !compact && matchingRelease != nil }, set: { showsWhatsNew = $0 })) {
             if let release = matchingRelease {
                 WhatsNewView(release: release) { showsWhatsNew = false }
-                    .presentationSizing(.page)
+                    .pokiPresentationSizing(.page)
                     .presentationDragIndicator(.visible)
             }
         }

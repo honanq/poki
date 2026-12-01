@@ -93,7 +93,7 @@ private struct WardrobeGrid: View {
 struct BearCustomizationView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var tab = BearWardrobeTab.headwear
-    @State private var accessibilityScrollPosition = ScrollPosition()
+    @State private var accessibilityScrollPosition = PokiScrollPosition()
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -140,7 +140,7 @@ struct BearCustomizationView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 24)
                 }
-                .scrollPosition($accessibilityScrollPosition)
+                .pokiScrollPosition($accessibilityScrollPosition)
                 .accessibilityIdentifier("wardrobe.page.\(tab.identifier)")
             } else {
                 VStack(spacing: 12) {
@@ -318,7 +318,7 @@ private struct BearWardrobeTabs: View {
 private struct BearWardrobeGridPage: View {
     let tab: BearWardrobeTab
     let isActive: Bool
-    @State private var scrollPosition = ScrollPosition()
+    @State private var scrollPosition = PokiScrollPosition()
 
     var body: some View {
         ScrollView {
@@ -329,7 +329,7 @@ private struct BearWardrobeGridPage: View {
         .clipShape(.rect(cornerRadius: 16))
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
-        .scrollPosition($scrollPosition)
+        .pokiScrollPosition($scrollPosition)
         .accessibilityIdentifier("wardrobe.page.\(tab.identifier)")
     }
 }
@@ -337,7 +337,7 @@ private struct BearWardrobeGridPage: View {
 private struct BearWardrobeGridCard: View {
     let tab: BearWardrobeTab
     let isActive: Bool
-    @Binding var scrollPosition: ScrollPosition
+    @Binding var scrollPosition: PokiScrollPosition
     @State private var headwearPalette: (outfit: BearOutfit, colors: [BearOutfitColorChannel: UIColor])?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -382,7 +382,7 @@ private struct BearPieceColors: View {
     let slot: BearOutfitSlot
     let isActive: Bool
     let palette: [BearOutfitColorChannel: UIColor]
-    @Binding var scrollPosition: ScrollPosition
+    @Binding var scrollPosition: PokiScrollPosition
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .subheadline) private var resetRowHeight: CGFloat = 45
     @State private var pendingColorReveal: UUID?

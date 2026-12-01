@@ -59,7 +59,7 @@ struct ShortcutEditor: View {
                     .padding(.vertical, 24)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .defaultScrollAnchor(.center, for: .alignment)
+            .pokiDefaultScrollAnchor(.center, for: .alignment)
             .padding(.horizontal, 24)
             .contentShape(.rect)
             .coordinateSpace(name: "shortcut.editor")

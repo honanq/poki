@@ -113,7 +113,15 @@ struct SetupView: View {
                 "Turn on **Enable UI Automation**.",
             ])
             ConfirmCard(step: .automation, title: "UI Automation is on", isOn: binding(\.uiAutomation))
-        case .background: BackgroundPage()
+        case .background:
+            if PokiJailbreakBuild.enabled {
+                InstructionsCard(lines: [
+                    "This **iOS 17 jailbreak compatibility build** uses IcliKit, the same automation library as Apelin. No developer VPN or pairing file is needed.",
+                    "Use a jailbreak-aware installer that preserves private entitlements, or the matching DEB. Ordinary Apple ID re-signing cannot grant these permissions.",
+                    "Turn Poki on to allow automation. Multi-finger gestures and automatic passcode unlocking are not supported by this backend.",
+                ])
+            }
+            BackgroundPage()
         }
     }
 
@@ -1004,7 +1012,15 @@ struct SetupStepPage: View {
                 "Turn on **Enable UI Automation**.",
             ])
             ConfirmCard(step: .automation, title: "UI Automation is on", isOn: binding(\.uiAutomation))
-        case .background: BackgroundPage()
+        case .background:
+            if PokiJailbreakBuild.enabled {
+                InstructionsCard(lines: [
+                    "This **iOS 17 jailbreak compatibility build** uses IcliKit, the same automation library as Apelin. No developer VPN or pairing file is needed.",
+                    "Use a jailbreak-aware installer that preserves private entitlements, or the matching DEB. Ordinary Apple ID re-signing cannot grant these permissions.",
+                    "Turn Poki on to allow automation. Multi-finger gestures and automatic passcode unlocking are not supported by this backend.",
+                ])
+            }
+            BackgroundPage()
         }
     }
 }

@@ -28,6 +28,11 @@ typedef NS_ENUM(NSInteger, PKUnlockResult) {
 @end
 
 @interface PKOutcome : NSObject
+#if POKI_JAILBREAK
++ (instancetype)jailbreakOutcomeWithDelivery:(PKDelivery)delivery code:(nullable NSString *)code
+                                     detail:(nullable NSString *)detail seconds:(double)seconds generation:(uint64_t)generation
+    NS_SWIFT_NAME(jailbreak(delivery:code:detail:seconds:generation:));
+#endif
 @property (nonatomic, readonly) PKDelivery delivery;
 /// A short code when the action was refused or failed ("native_session_invalidated", "reply_timeout").
 @property (nonatomic, readonly, nullable) NSString *code;

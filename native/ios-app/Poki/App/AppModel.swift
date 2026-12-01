@@ -188,7 +188,7 @@ final class AppModel {
     private(set) var passcodeHint = false
     /// Turning on now will probably bring up iOS's passcode screen (no automation has started since
     /// this iPhone last restarted, or ever): the owner is told first (`passcodeHeadsUp`).
-    var passcodeExpected: Bool { storage.defaults.double(forKey: Self.automationBootKey) != BootClock.current }
+    var passcodeExpected: Bool { !PokiJailbreakBuild.enabled && storage.defaults.double(forKey: Self.automationBootKey) != BootClock.current }
     var passcodeHeadsUp = false
     private(set) var passcodeConfirmationPending = false
     static let passcodeConfirmationMessage: LocalizedStringResource = "To turn on automation, open Settings › Setup and tap Continue."
@@ -455,7 +455,7 @@ final class AppModel {
         if IdleSessionPolicy.forSystem(systemVersion) == .close, AutomationAllowance.saved(in: resolvedStorage)?.covers(boot: BootClock.current, at: Date()) == true {
             InProcessWDA.gate.withLock { $0.startedThisBoot = true }
         }
-        self.requiresDiskImageCheck = requiresDiskImageCheck ?? !Self.onSimulator
+        self.requiresDiskImageCheck = requiresDiskImageCheck ?? (!Self.onSimulator && !PokiJailbreakBuild.enabled)
         // A reinstall emptied the container: the pairing file comes back from the Keychain (and the
         // setup state did the same in `SetupState.load`), so the owner is not sent through setup again.
         if SetupVault.restorePairingIfMissing(storage: resolvedStorage) { AppLog.shared.add("pairing", "pairing file restored from the Keychain after a reinstall") }
@@ -883,7 +883,7 @@ final class AppModel {
                     self.log.add("session-timing", String(format: "session_ready uptime=%.6f", ProcessInfo.processInfo.systemUptime))
                     self.automationStarted()
                     // An open session proves both, also when the launcher only found the image mounted.
-                    if !self.setup.developerMode || !self.setup.uiAutomation {
+                    if !PokiJailbreakBuild.enabled, !self.setup.developerMode || !self.setup.uiAutomation {
                         var confirmed = self.setup
                         confirmed.developerMode = true
                         confirmed.uiAutomation = true
@@ -998,6 +998,10 @@ final class AppModel {
 
     /// Turns on when Poki was on (or Poki Setup just installed it) and the pairing and disk image are there.
     private func turnOnIfWanted() {
+        if PokiJailbreakBuild.enabled {
+            if wantsOn, !sessionOn { startSession(reconnectLocal: false) }
+            return
+        }
         Task {
             await tunnel.refresh()
             await diskImage.ensureChecked()
@@ -1047,6 +1051,7 @@ final class AppModel {
     /// Poki is being closed: end the runner now (the launcher kills its process) instead of leaving
     /// iOS's automation banner up for half a minute. iOS gives a few seconds for this.
     private func appWillTerminate() {
+        PokiJailbreakBuild.setOwnerEnabled(false)
         // The Live Activity goes with the app; the pause below gives its end time to reach iOS.
         ActivityController.endAll()
         guard sessionOn else { Thread.sleep(forTimeInterval: 0.5); return }
@@ -1223,6 +1228,10 @@ final class AppModel {
         diskImage.refreshAvailability()
         // Turning on is the owner asking for automation again, after a cancelled passcode screen too.
         InProcessWDA.gate.withLock { $0.declined = false }
+        if PokiJailbreakBuild.enabled {
+            beginSession()
+            return
+        }
         // The first automation after a restart (or ever) brings up iOS's own passcode screen. With
         // Poki in front, the owner is told first that it is expected and that Poki cannot see it.
         // Start asks for everything at once: the note now, and on Continue the session's first open
@@ -1293,7 +1302,9 @@ final class AppModel {
     private func checkSessionStartPreconditions() -> (pairing: String, relay: RelayAddress?)? {
         guard !sessionOn else { return nil }
         problem = nil
-        #if targetEnvironment(simulator)
+        #if POKI_JAILBREAK
+        let pairing = ""
+        #elseif targetEnvironment(simulator)
         // A simulator has no pairing, disk image or launcher: the runner is WebDriverAgent started on
         // the Mac (see `launchRunner`).
         let pairing = pairingPath ?? ""
@@ -1334,6 +1345,7 @@ final class AppModel {
         activity.start(deviceName: deviceName)
         log.add("activity", activity.isRunning ? "Live Activity started" : "Live Activity not running: \(activity.lastError ?? "unknown reason")")
         sessionOn = true
+        PokiJailbreakBuild.setOwnerEnabled(true)
         wantsOn = true
         launcherConfig = LauncherConfig(pairing_file: pairing, ddi_dir: AppFiles.ddiDirectory.path, in_process: automationPath == .inProcess, ddi_marker: Self.ddiMarker)
         lastAgentActivity = Date()
@@ -1412,6 +1424,7 @@ final class AppModel {
 
     /// The update is accepted by iOS. Keep the loopback and wantsOn for the replacement app.
     func windDownForUpdate() async {
+        PokiJailbreakBuild.setOwnerEnabled(false)
         sessionStartTask?.cancel()
         pendingPrepareForTask = false
         idleTimer?.invalidate(); idleTimer = nil
@@ -1436,6 +1449,7 @@ final class AppModel {
     }
 
     func stopSession() {
+        PokiJailbreakBuild.setOwnerEnabled(false)
         let awaitingAuthorization = passcodeConfirmationPending || inProcessPasscode || runner.code == "passcode"
         cancelPasscodeHeadsUp()
         sessionStartTask?.cancel()
@@ -1478,7 +1492,9 @@ final class AppModel {
         activityText = "Idle"
     }
 
-    func restartRunner() { launcher.restart() }
+    func restartRunner() {
+        if PokiJailbreakBuild.enabled { launchRunner() } else { launcher.restart() }
+    }
 
     #if targetEnvironment(simulator)
     static let onSimulator = true
@@ -1487,7 +1503,10 @@ final class AppModel {
     #endif
 
     private func launchRunner() {
-        #if targetEnvironment(simulator)
+        #if POKI_JAILBREAK
+        runnerChanged(RunnerStatus(state: "running", detail: "Preparing the privileged on-device automation backend", code: "jailbreak"))
+        return
+        #elseif targetEnvironment(simulator)
         // On a simulator, WebDriverAgent runs from Xcode on the Mac (`xcodebuild test` of
         // WebDriverAgentRunner, as in .github/workflows/ios-core.yml) and answers on 127.0.0.1:8100.
         Task { [weak self] in
@@ -1891,7 +1910,7 @@ final class AppModel {
     }
 
     private var automationNeedsLoopbackRecovery: Bool {
-        guard sessionOn, !runnerPaused, !hasOpenInProcessSession, !InProcessWDA.automationDeclined else { return false }
+        guard !PokiJailbreakBuild.enabled, sessionOn, !runnerPaused, !hasOpenInProcessSession, !InProcessWDA.automationDeclined else { return false }
         if automationPath == .runner || !imageMounted() { return true }
         if runner.code == "local_ddi" {
             guard case .failed(let code, _) = inProcessSession else { return false }
@@ -1977,6 +1996,7 @@ final class AppModel {
         if status.code == "passcode" {
             return .awaitingAutomationAuthorization("iOS is waiting for the owner to enter the passcode in the system prompt on the iPhone. The Live Activity asks them. Continue the task once automation is ready")
         }
+        if PokiJailbreakBuild.enabled { return status.coreState }
         let preLaunch = ["connecting", "pairing", "tunnel", "waiting_network", "standby", "idle"].contains(status.state)
         if preLaunch, !loopback.isWorking, loopback.state != .checking || status.state == "waiting_network" {
             if loopback.cellularRefused {
@@ -2001,6 +2021,8 @@ final class AppModel {
             preparingCellularImage = false
         }
         switch status.state {
+        case "running" where status.code == "jailbreak":
+            clearLoopbackProblemIfNeeded()
         case "running" where status.code == "local_ddi":
             servicesSilent = false
             clearLoopbackProblemIfNeeded()
