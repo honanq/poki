@@ -1,0 +1,5 @@
+#!/bin/bash
+
+launchctl load /Library/LaunchDaemons/com.honanq.pokiautod.plist 2>/dev/null || true
+
+exit 0
