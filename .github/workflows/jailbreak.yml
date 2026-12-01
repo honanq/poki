@@ -1,0 +1,55 @@
+name: Poki Automation deb
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios17-compat]
+    paths:
+      - 'jailbreak/**'
+      - '.github/workflows/jailbreak.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jailbreak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deb:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      THEOS: ${{ github.workspace }}/theos
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Theos (roothide)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$THEOS"
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch iOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks" /tmp/sdksrc
+          curl -fL --retry 3 -o /tmp/sdks.tar.gz https://codeload.github.com/theos/sdks/tar.gz/refs/heads/master
+          tar -xzf /tmp/sdks.tar.gz -C /tmp/sdksrc sdks-master/iPhoneOS16.5.sdk
+          cp -R /tmp/sdksrc/sdks-master/iPhoneOS16.5.sdk "$THEOS/sdks/"
+
+      - name: Setup package tools
+        run: which ldid || brew install ldid
+
+      - name: Build RootHide package
+        shell: bash
+        working-directory: jailbreak/pokiautod
+        run: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokiAutomation-RootHide-deb
+          path: jailbreak/pokiautod/packages/*.deb
+          if-no-files-found: error

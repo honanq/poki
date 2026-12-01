@@ -1483,7 +1483,7 @@ final class AppModel {
     #if targetEnvironment(simulator)
     static let onSimulator = true
     #else
-    static let onSimulator = false
+    static let onSimulator = FileManager.default.fileExists(atPath: "/var/mobile/Documents/wiki.qaq.poki/automation_token")
     #endif
 
     private func launchRunner() {

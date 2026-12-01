@@ -6,6 +6,9 @@ on:
   workflow_dispatch:
   push:
     branches: [ios17-compat]
+    paths-ignore:
+      - 'jailbreak/**'
+      - '.github/workflows/jailbreak.yml'
 
 permissions:
   contents: read
