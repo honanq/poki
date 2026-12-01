@@ -117,7 +117,7 @@ final class MCPSignInSheet: NSObject, ASWebAuthenticationPresentationContextProv
 
     func present(_ url: URL) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
-            let session = ASWebAuthenticationSession(url: url, callback: .customScheme("poki")) { callback, error in
+            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "poki") { callback, error in
                 if let callback { continuation.resume(returning: callback); return }
                 let failure: any Error = (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin
                     ? MCPConnectorError.cancelled : (error ?? MCPConnectorError.cancelled)
