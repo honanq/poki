@@ -214,3 +214,73 @@ private final class PokiScrollHandle: NSObject {
         return nil
     }
 }
+
+private struct PokiScrollProbe: UIViewRepresentable {
+    let handle: PokiScrollHandle
+    var geometry: ((PokiScrollGeometry) -> Void)? = nil
+    var interacting: ((PokiScrollGeometry) -> Void)? = nil
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        handle.geometry = geometry
+        handle.interacting = interacting
+        handle.attach(from: view)
+    }
+}
+
+private struct PokiLegacyScrollPosition: ViewModifier {
+    @Binding var position: PokiScrollPosition
+    @State private var handle = PokiScrollHandle()
+
+    func body(content: Content) -> some View {
+        ScrollViewReader { proxy in
+            content
+                .background(PokiScrollProbe(handle: handle))
+                // The starting place by id; the bottom a chat opens at is the scroll anchor's.
+                .onAppear { if position.serial == 0 { move(proxy) } }
+                .onChange(of: position.serial) { move(proxy) }
+        }
+    }
+
+    private func move(_ proxy: ScrollViewProxy) {
+        if let target = position.target {
+            proxy.scrollTo(target, anchor: position.anchor)
+        } else if let edge = position.edge, position.serial > 0 {
+            handle.go(edge)
+        }
+    }
+}
+
+private struct PokiLegacyScrollGeometry<Value: Equatable>: ViewModifier {
+    var transform: (PokiScrollGeometry) -> Value
+    var action: (Value, Value) -> Void
+    @State private var handle = PokiScrollHandle()
+    @State private var last: Value?
+
+    func body(content: Content) -> some View {
+        content.background(PokiScrollProbe(handle: handle, geometry: { geometry in
+            let next = transform(geometry)
+            // The first reading only sets the starting point, as iOS 18 calls back on changes.
+            guard let old = last else { last = next; return }
+            guard old != next else { return }
+            last = next
+            action(old, next)
+        }))
+    }
+}
+
+private struct PokiLegacyScrollPhase: ViewModifier {
+    var action: (PokiScrollPhase, PokiScrollPhase, PokiScrollContext) -> Void
+    @State private var handle = PokiScrollHandle()
+
+    func body(content: Content) -> some View {
+        content.background(PokiScrollProbe(handle: handle, interacting: { geometry in
+            action(.other, .interacting, PokiScrollContext(geometry: geometry))
+        }))
+    }
+}
