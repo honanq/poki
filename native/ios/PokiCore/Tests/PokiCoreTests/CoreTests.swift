@@ -945,6 +945,59 @@ final class ApprovalTests: XCTestCase {
         XCTAssertEqual(core.pendingApproval?.reason, "a call (in Phone)")
     }
 
+    func testChatPermissionIsBoundToOneInvocationAndDoesNotClearTheActualTap() async throws {
+        let (core, wda, _) = makeCore()
+        let first = Task { await core.confirmChatStep(summary: "Make a payment", localTask: "chat#1", waiting: 3) }
+        _ = await eventually { core.pendingApproval != nil }
+        let pending = try XCTUnwrap(core.pendingApproval)
+        XCTAssertEqual(pending.workspaceSession, "chat#1")
+        XCTAssertFalse(pending.stopsWhenOff)
+        let concurrent = await core.confirmChatStep(summary: "Share", localTask: "chat#2", waiting: 0.1)
+        XCTAssertFalse(concurrent)
+        XCTAssertEqual(core.pendingApproval?.id, pending.id)
+        core.resolveApproval(id: "wrong-id", approved: true)
+        XCTAssertEqual(core.pendingApproval?.id, pending.id)
+        core.resolveApproval(id: pending.id, approved: true)
+        let allowed = await first.value
+        XCTAssertTrue(allowed)
+        XCTAssertNil(core.pendingApproval)
+        wda.source([("Button", "Pay")])
+        _ = await core.call("look", [:])
+        let actual = await core.call("do", ["actions": [["tap": 1]]])
+        XCTAssertTrue(actual.text.contains("approval_required"), actual.text)
+        XCTAssertEqual(core.pendingApproval?.reason, "a payment (\"pay\")")
+        XCTAssertTrue(wda.bodies("POST /wda/tap").isEmpty)
+    }
+
+    func testChatConfirmationNeverAsksOutsideButtonModeAndFailsClosedOnCancellationOrTimeout() async throws {
+        let mode = LockedBox(ApprovalMode.reply)
+        let (core, _, _) = makeCore { $0.approvalMode = { mode.value } }
+        for unavailable in [ApprovalMode.reply, .off] {
+            mode.value = unavailable
+            let allowed = await core.confirmChatStep(summary: "Share", localTask: "chat#1", waiting: 0.1)
+            XCTAssertFalse(allowed)
+            XCTAssertNil(core.pendingApproval)
+        }
+        mode.value = .confirm
+        let timedOut = await core.confirmChatStep(summary: "Share", localTask: "chat#1", waiting: 0.05)
+        XCTAssertFalse(timedOut)
+        XCTAssertNil(core.pendingApproval)
+        let cancelled = Task { await core.confirmChatStep(summary: "Share", localTask: "chat#2", waiting: 3) }
+        _ = await eventually { core.pendingApproval != nil }
+        let stale = try XCTUnwrap(core.pendingApproval)
+        cancelled.cancel()
+        let allowed = await cancelled.value
+        XCTAssertFalse(allowed)
+        let fresh = Task { await core.confirmChatStep(summary: "Share", localTask: "chat#3", waiting: 3) }
+        _ = await eventually { core.pendingApproval != nil }
+        let active = try XCTUnwrap(core.pendingApproval)
+        core.resolveApproval(id: stale.id, approved: true)
+        XCTAssertEqual(core.pendingApproval?.id, active.id)
+        core.resolveApproval(id: active.id, approved: false)
+        let denied = await fresh.value
+        XCTAssertFalse(denied)
+    }
+
     /// The Voice tab's "tap Send" goes through the Mac, not `do`; it is held by the same rules and the same approval.
     func testAVoiceTapOnSendInMessagesWaitsForTheOwner() async {
         let (core, _, _) = makeCore()

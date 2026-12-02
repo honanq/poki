@@ -87,6 +87,9 @@ final class LiveCore: CoreSession {
     func clearTap(on text: String, inApp bundleID: String?, named name: String?, waiting seconds: Double) async -> TapClearance {
         await core.clearTap(on: text, inApp: bundleID, named: name, waiting: seconds)
     }
+    func confirmChatStep(summary: String, localTask: String, waiting seconds: Double) async -> Bool {
+        await core.confirmChatStep(summary: summary, localTask: localTask, waiting: seconds)
+    }
     func clearConnectorStep(connector: String, summary: String, always: Bool, waiting seconds: Double) async -> TapClearance {
         await core.clearConnectorStep(connector: connector, summary: summary, always: always, waiting: seconds)
     }

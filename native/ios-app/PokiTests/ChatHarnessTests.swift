@@ -2698,6 +2698,70 @@ final class ChatHarnessTests: XCTestCase {
         return fn["description"] as? String
     }
 
+    func testModelPermissionWaitsOnNativeButtonsAndNotOnChat() async throws {
+        let defaults = UserDefaults.standard
+        let mode = defaults.object(forKey: ApprovalClassifier.modeKey)
+        defaults.set(ApprovalClassifier.Mode.confirm.rawValue, forKey: ApprovalClassifier.modeKey)
+        defer { defaults.set(mode, forKey: ApprovalClassifier.modeKey) }
+        for allow in [true, false] {
+            let server = try FakeCompletions(replies: [
+                FakeCompletions.tool("ask_user", ["question": "May I submit the private form for Mary?", "options": [["label": "Yes"], ["label": "No"]]]),
+                FakeCompletions.tool(Harness.confirmationName, ["operation": "submit_form"]),
+                FakeCompletions.text("Finished."),
+            ])
+            let chat = chat(on: server, kind: .poki)
+            let model = try XCTUnwrap(app)
+            chat.newConversation()
+            defer {
+                if chat.running { chat.stop() }; model.stopSession()
+                SessionStore.shared.delete(chat.sessionID)
+            }
+            chat.send("Prepare the form; ask before submitting it.")
+            try await until(10) { !model.approvals.isEmpty }
+            let approval = try XCTUnwrap(model.approvals.first)
+            XCTAssertNil(chat.waitingQuestion)
+            XCTAssertTrue(chat.running)
+            XCTAssertEqual(server.requests.count, 2)
+            XCTAssertTrue(Self.toolNames(server.requests[0]).contains(Harness.confirmationName))
+            XCTAssertTrue(approval.id.hasPrefix("confirmation-"))
+            XCTAssertFalse(approval.lockScreenSummary.contains("Mary"))
+            XCTAssertFalse(approval.offersStopAsking)
+            XCTAssertNil(model.liveActivityReturnTask)
+            _ = try await StopAskingIntent(approvalID: approval.id).perform()
+            XCTAssertEqual(model.approvalMode, .confirm)
+            XCTAssertEqual(model.approvals.first?.id, approval.id)
+            if allow { _ = try await ApproveActionIntent(approvalID: approval.id).perform() }
+            else { _ = try await DenyActionIntent(approvalID: approval.id).perform() }
+            try await until(10) { !chat.running }
+            if allow {
+                XCTAssertTrue(server.requests.contains { Self.toolAnswer($0).contains("No action was sent") })
+            } else {
+                XCTAssertFalse(chat.entries.contains { if case .poki("Finished.") = $0.kind { true } else { false } })
+            }
+            XCTAssertTrue(model.approvals.isEmpty)
+        }
+    }
+
+    func testExplicitBinaryPreferenceIsNotPermission() async throws {
+        let defaults = UserDefaults.standard
+        let mode = defaults.object(forKey: ApprovalClassifier.modeKey)
+        defaults.set(ApprovalClassifier.Mode.confirm.rawValue, forKey: ApprovalClassifier.modeKey)
+        defer { defaults.set(mode, forKey: ApprovalClassifier.modeKey) }
+        let server = try FakeCompletions(replies: [
+            FakeCompletions.tool("ask_user", ["purpose": "choice", "question": "Do you prefer the window seat?", "options": [["label": "Yes"], ["label": "No"]]]),
+            FakeCompletions.text("Window seat selected."),
+        ])
+        let chat = chat(on: server, kind: .poki)
+        chat.newConversation()
+        defer { if chat.running { chat.stop() }; app?.stopSession(); SessionStore.shared.delete(chat.sessionID) }
+        chat.send("Compare the seat options.")
+        try await until(10) { chat.waitingQuestion != nil }
+        XCTAssertEqual(app?.approvals.count, 0)
+        chat.answer("Yes", picked: true)
+        try await until(10) { !chat.running }
+        XCTAssertTrue(server.requests.contains { Self.toolAnswer($0).contains("not an approval") })
+    }
+
     /// A question from the model (ask_user) waits for the owner, as long as it takes: the task stays
     /// open, nothing is chosen for the owner and the model is not asked again until the owner picks an
     /// option. The answer goes back as the call's result, says it is no approval, never reaches the

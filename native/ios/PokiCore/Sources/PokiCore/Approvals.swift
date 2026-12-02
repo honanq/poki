@@ -356,7 +356,7 @@ final class Approvals: @unchecked Sendable {
 
     private enum Event {
         case inspectPending
-        case request(Approval)
+        case request(Approval, onlyIfIdle: Bool)
         case withdraw(id: String)
         case withdrawPending
         case rekey(id: String, scope: ApprovalScope)
@@ -442,7 +442,10 @@ final class Approvals: @unchecked Sendable {
                 effects.pending = approval
             }
 
-        case .request(let approval):
+        case .request(let approval, let onlyIfIdle):
+            if onlyIfIdle {
+                guard case .idle = state else { break }
+            }
             clearCurrent(into: &effects)
             state = .pending(approval: approval, waiters: [:])
             effects.events.append(.approvalRequested(approval))
@@ -552,10 +555,14 @@ final class Approvals: @unchecked Sendable {
     }
 
     func request(app: String, summary: String, reason: String, scope: ApprovalScope, workspaceSession: String? = nil, stopsWhenOff: Bool = false,
-                 session: String? = nil, intent: String? = nil, sourceSession: String? = nil) -> Approval {
+                 session: String? = nil, intent: String? = nil, sourceSession: String? = nil,
+                 onlyIfIdle: Bool = false, expiresAfter: Double? = nil) -> Approval {
         let date = Date()
+        let lifetime = min(self.lifetime, expiresAfter ?? self.lifetime)
+        // Model confirmations are answered out of process too. An expired button must never address another run.
+        let uuid = UUID().uuidString.lowercased()
         let approval = Approval(
-            id: String(UUID().uuidString.prefix(8)).lowercased(),
+            id: onlyIfIdle ? "confirmation-\(uuid)" : String(uuid.prefix(8)),
             app: app,
             summary: summary,
             reason: reason,
@@ -568,7 +575,7 @@ final class Approvals: @unchecked Sendable {
             workspaceSession: workspaceSession,
             sourceSession: sourceSession
         )
-        apply(.request(approval), now: date)
+        apply(.request(approval, onlyIfIdle: onlyIfIdle), now: date)
         Task { [weak self, lifetime] in
             await sleep(seconds: lifetime + 0.05)
             _ = self?.pending

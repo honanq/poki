@@ -507,6 +507,20 @@ public final class PokiCore: @unchecked Sendable {
         }
     }
 
+    /// A model asks permission to continue its task, not to authorize a device action. Only the
+    /// requesting invocation can consume this ticket; a later `do` still needs its own clearance.
+    /// `summary` is a localized, allowlisted operation label supplied by the app, never model prose.
+    public func confirmChatStep(summary: String, localTask: String, waiting seconds: Double) async -> Bool {
+        guard config.approvalMode() == .confirm, !localTask.isEmpty, seconds.isFinite, seconds > 0, !Task.isCancelled else { return false }
+        let scope = ApprovalScope(actions: "chat-confirmation:\(UUID().uuidString)")
+        let approval = approvals.request(app: "Poki", summary: summary, reason: "confirmation requested by the chat model",
+                                         scope: scope, workspaceSession: localTask, onlyIfIdle: true, expiresAfter: seconds)
+        defer { approvals.withdraw(id: approval.id) }
+        guard case .approved? = await approvals.wait(id: approval.id, seconds: seconds), !Task.isCancelled,
+              config.approvalMode() == .confirm else { return false }
+        return approvals.consumeGrant(scope: scope, workspaceSession: localTask) != nil
+    }
+
     /// A step the chat's model takes through a connector (a remote MCP server) rather than on the phone:
     /// it asks the owner with the same approval (card, Live Activity, notification, and the chat's
     /// sensitivity check) as a sensitive `do`. Never Ask lets it through unless `always`, the

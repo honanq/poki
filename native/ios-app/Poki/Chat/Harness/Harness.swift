@@ -328,6 +328,9 @@ enum Harness {
             parts.append(replyApprovals + (asking ? " Ask this in your reply, never with ask_user: ask_user is for choices, not permission." : ""))
         } else if ApprovalClassifier.mode == .confirm {
             parts.append(buttonApprovals)
+            if asking {
+                parts.append("When you independently need a yes/no permission for a consequential operation, call request_confirmation alone and wait there. Never finish the task or use ask_user for this. If the actual tool already asks, use it directly without asking twice.")
+            }
         }
         parts.append(recipients)
         if includeMemoryAttribution ?? !SkillStore.shared.notes.isEmpty {
@@ -394,12 +397,14 @@ enum Harness {
                           includeCountedScrollReply: Bool = true,
                           includePersonalContext: Bool = true,
                           includeAskUser: Bool = false,
+                          includeConfirmation: Bool = ApprovalClassifier.mode == .confirm,
                           resultCardMode: ResultCardMode = .all) -> [ToolSpec] {
         let senses = includePersonalContext ? [SensesContext.spec] : []
-        let taskTools = Self.taskTools(includeCountedScroll: includeCountedScroll,
+        var taskTools = Self.taskTools(includeCountedScroll: includeCountedScroll,
                                        includeCountedScrollReply: includeCountedScrollReply,
                                        includeAskUser: !inSplitView && includeAskUser,
                                        resultCardMode: resultCardMode)
+        if includeConfirmation && includeAskUser && !inSplitView { taskTools.append(requestConfirmation) }
         if !inSplitView {
             let webTools = includeMemoryAttribution ? WebTools.specs.map(withActionMemoryIDs) : WebTools.specs
             let extra = resultCardMode == .none ? [findApp] : [findApp, getScreenshot]
@@ -615,11 +620,40 @@ enum Harness {
         ].joined(separator: "\n\n")
     }
 
+    /// An operation label, never a caller-supplied question, recipient, amount, or credential on the Lock Screen.
+    enum ConfirmationOperation: String, CaseIterable {
+        case sendMessage = "send_message", call, payment, delete, share, submitForm = "submit_form", changeSettings = "change_settings"
+
+        @MainActor var label: String {
+            switch self {
+            case .sendMessage: AppLocalization.text(LocalizedStringResource("Send a message"))
+            case .call: AppLocalization.text(LocalizedStringResource("Call"))
+            case .payment: AppLocalization.text(LocalizedStringResource("Make a payment"))
+            case .delete: AppLocalization.text(LocalizedStringResource("Delete"))
+            case .share: AppLocalization.text(LocalizedStringResource("Share"))
+            case .submitForm: AppLocalization.text(LocalizedStringResource("Submit a form"))
+            case .changeSettings: AppLocalization.text(LocalizedStringResource("Change settings"))
+            }
+        }
+    }
+
+    nonisolated static let confirmationName = "request_confirmation"
+    static let requestConfirmation = ToolSpec(
+        name: confirmationName,
+        description: "Request the owner's permission to proceed with one consequential operation. Use only when you would otherwise ask whether you may take this step; not for a preference or to confirm a guarded tool twice. Call alone. This waits for Allow or Don't Allow without opening chat. It never authorizes the actual tool, which still enforces its own rules. Only give the operation category; no other text.",
+        schema: object(["operation": ["type": "string", "enum": ConfirmationOperation.allCases.map(\.rawValue)]], ["operation"]))
+
+    /// Both engines must stop without returning to chat on refusal, expiry or a malformed permission call.
+    nonisolated static func authorizationDeclined(_ answer: PokiCore.ToolAnswer, tool: String) -> Bool {
+        answer.automationAuthorizationDeclined || (tool == confirmationName && answer.isError)
+    }
+
     static let askUser = ToolSpec(
         name: "ask_user",
         description: "Ask the owner one question with two or three options, and wait for the answer: it comes back as this call's result. Ask only when the answer changes what you do next and nothing settles it: not the owner's words, this conversation, the saved notes or the screen. For example: the app the owner named is not installed (search on the web, or install it first?); the owner says they are unsure between the web and an app (even if they name an app); installed apps listed for this iPhone, the screen, or the saved notes show several apps for the task and nothing says which the owner uses; the words can mean two different tasks. Never ask which app when the owner chose one without web-vs-app uncertainty or only one usual app fits, never ask before looking at a page that will show the options, never ask how to operate the phone (try it and look), never ask to confirm a step you can take, and never ask for permission. Never ask for passwords, passcodes, PINs, verification codes, one-time codes, payment card numbers, or account credentials; use web_handoff or do {handoff} instead. The answer is a choice, not an approval, and lets no step through: payments, deletions, Wallet and every step the rules flag still ask the owner on their own approval card. One question per call, with no other call in the same reply. question: one short sentence in the owner's language that fits within two lines (about 30 Chinese characters, or equally brief in English). The Lock Screen shows only the question itself, so put extra details in your reply text alongside this call. options: short answers of a few words each. recommended: true on at most one option, the one the owner's past choices or the screen favour; on none when nothing does. app: the option's app, as a bundle ID, when the option is to use an app. emoji: one emoji for an option that is not an app when one fits it well (🚄 for a train ticket, ✈️ for a flight); leave it out otherwise, and never put emoji in the question or a label. allow_other: false only when no answer but the options makes sense; otherwise the owner may also type their own. The task waits for the answer, however long it takes.",
         schema: object([
             "question": string,
+            "purpose": ["type": "string", "enum": ["choice"], "description": "For a bare yes/no preference or missing fact, explicitly mark it as a choice. Never use this for permission to act."],
             "options": ["type": "array", "minItems": 2, "maxItems": 3,
                         "items": object(["label": string, "recommended": ["type": "boolean"], "app": string, "emoji": string], ["label"])],
             "allow_other": ["type": "boolean"],

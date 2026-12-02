@@ -63,10 +63,12 @@ struct PokiActivityAttributes: ActivityAttributes {
         /// Finished screen tool calls (one per batch), and how many did not go through.
         var stepCount = 0
         var failedCount = 0
+        /// Last acknowledged input in the current tool call (indices from 1), not a finished call.
+        var batchInput: BatchInput? = nil
         /// The plan's steps (from 1) under which an action did not go through: their segments draw red.
         /// Optional so a state saved before this field still decodes. Kept by ActivityController.
         var failedSteps: [Int]? = nil
-        /// Safe action category of the latest finished screen call; nil on failure.
+        /// Safe action category of the latest finished screen call, even when it failed.
         var previous: String?
         /// When the run finished (phase `done`), so the summary shows a fixed duration.
         var endedAt: Date?
@@ -81,6 +83,11 @@ struct PokiActivityAttributes: ActivityAttributes {
 
         /// The model's reported plan, independent of the screen tool completions above.
         var plan: Plan?
+    }
+    struct BatchInput: Codable, Hashable {
+        var action: Int
+        var total: Int
+        var nestedStep: Int?
     }
     /// report_plan's plan, in the model's own words: the Live Activity says the step under way as the
     /// plan words it ("Open the chat with Mom"), not the tap under it.

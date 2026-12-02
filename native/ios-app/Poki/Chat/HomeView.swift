@@ -26,6 +26,13 @@ enum HomeMotion {
     /// The two rows of suggestions, in points a second: positive goes left, negative right. Slow, and
     /// a little apart, so the rows never move as one.
     static let pillSpeeds: (top: Double, bottom: Double) = (20, -18)
+    static func pillRestReason(reduceMotion: Bool, hot: Bool, lowPower: Bool) -> String? {
+        if reduceMotion { return "reduced-motion" }
+        if hot { return "thermal" }
+        if #available(iOS 18, *), lowPower { return "low-power" }
+        if PerfSwitch.on(.pillsStill) { return "perf-still" }
+        return nil
+    }
     /// `-pokiSlow 4` plays the whole change four times slower, for a slow-motion recording of it.
     static let slow = max(1, UserDefaults.standard.double(forKey: "pokiSlow"))
     /// Every animation of the change goes through here, delays included.
@@ -528,6 +535,7 @@ struct HomePage<Footer: View>: View {
     @State private var page = CGRect.zero
     /// Counts the long presses, for a tap in the hand.
     @State private var holds = 0
+    @State private var loggedLegacyMarquee = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -643,15 +651,26 @@ struct HomePage<Footer: View>: View {
     }
 
     /// One row of pills that goes by on its own, slowly and without an end, and that a finger stops,
-    /// moves and flicks (`Marquee`). It stands still with Reduce Motion, in Low Power Mode, while the
-    /// phone runs hot and while the keyboard is up, and its clock stops when the page is not in front or the drawer is open. With VoiceOver it is a plain row, each pill
+    /// moves and flicks (`Marquee`). Heat and Reduce Motion stop it. In Low Power Mode the iOS 17
+    /// timer ticks less often; newer systems keep the rows still. Rows hide for the keyboard and
+    /// stop when the page is not in front or the drawer is open. With VoiceOver it is a plain row, each pill
     /// once. The two ends fade out over 32 points, glass included. The first row starts a little way
     /// along, so the two rows do not line up.
     private func row(_ ideas: [HomeShortcut], at index: Int, speed: Double, start: CGFloat) -> some View {
         let signature = ideas.map { "\($0.id)|\($0.app)|\($0.appName)|\($0.text)" }.joined(separator: ";") + "|\(busy)|\(typeSize)"
-        return Marquee(speed: speed, spacing: 8, start: start, edgeFade: 32, running: !reduceMotion && !DeviceStrain.shared.resting && !writing && !PerfSwitch.on(.pillsStill),
+        let strain = DeviceStrain.shared
+        let rest = HomeMotion.pillRestReason(reduceMotion: reduceMotion, hot: strain.hot, lowPower: strain.lowPower)
+        return Marquee(speed: speed, spacing: 8, start: start, edgeFade: 32, running: rest == nil && !writing,
                 active: home && !covered, loops: !voiceOver, stopped: busy, signature: signature) {
             ForEach(ideas) { idea in shortcut(idea, row: index) }
+        }
+        .onAppear {
+            if #unavailable(iOS 18) {
+                guard index == 0, !loggedLegacyMarquee else { return }
+                loggedLegacyMarquee = true
+                let mode = voiceOver ? "single-copy" : (!home || covered || busy ? "covered" : rest ?? (strain.lowPower ? "auto-24Hz" : "auto-60Hz"))
+                AppLog.shared.add("marquee", "iOS 17 SwiftUI timer; initial policy=\(mode)")
+            }
         }
     }
 

@@ -26,9 +26,8 @@ import UniformTypeIdentifiers
 /// change the compact island and the Lock Screen (the event tag); they never expand it.
 ///
 /// Sending: a state that needs the person (an approval, its answer, a problem, a pairing code, the
-/// end of a run) goes out at once, in order. Plain progress waits 700 ms for the next one and only
-/// the newest goes out, within a budget of two at once and then one a second, so a fast agent never
-/// queues minutes of old steps behind the island.
+/// end of a run) goes out at once, in order. At most one progress update waits for an in-flight
+/// send and a budget token; it reads the latest cumulative progress when it can actually send.
 @MainActor
 final class ActivityController {
     private var activity: Activity<PokiActivityAttributes>?
@@ -44,15 +43,11 @@ final class ActivityController {
     private let eventLifetime: Duration = .seconds(6)
     /// Start, app switch and finish pop-ups are spaced this far apart.
     private let alertSpacing: TimeInterval = 6
-    /// Plain progress waits this long for a newer state before it is sent.
-    private static let coalescing: Duration = .milliseconds(700)
 
     private var lastAlert = Date.distantPast
     private var budget = UpdateBudget()
-    private var plainWaiting = false
     private var worker: Task<Void, Never>?
     private var tail: Task<Void, Never>?
-    private var updateSequence: UInt64 = 0
     private var finishTimer: Task<Void, Never>?
     private var chatOwnsCompletion = false
     private var foldTimer: Task<Void, Never>?
@@ -74,6 +69,7 @@ final class ActivityController {
     }
 
     private func clearActivity() {
+        worker?.cancel(); worker = nil
         activity = nil
         contentObserver?.cancel()
         contentObserver = nil
@@ -177,6 +173,8 @@ final class ActivityController {
         do {
             let started = try Activity.request(attributes: PokiActivityAttributes(deviceName: deviceName), content: content, pushType: nil)
             activity = started
+            // Ending the previous ID keeps its own captured tail. It must not block this ID's updates.
+            tail = nil
             budget = UpdateBudget()
             lastError = nil
             contentObserver = Task { [weak self] in
@@ -199,9 +197,19 @@ final class ActivityController {
         } catch { lastError = AppLocalization.text(LocalizedStringResource("The Live Activity did not start. \(error.localizedDescription)")) }
     }
 
+    /// Runner acknowledged input. One call can report several of these before it has an outcome.
+    func reportBatchInput(action: Int, total: Int, nestedStep: Int?) {
+        guard state.phase == .working, state.approval == nil, state.handoff == nil, state.question == nil,
+              action > 0, action <= total, nestedStep.map({ $0 > 0 }) ?? true else { return }
+        let input = PokiActivityAttributes.BatchInput(action: action, total: total, nestedStep: nestedStep)
+        guard state.batchInput != input else { return }
+        update { $0.batchInput = input }
+    }
+
     /// Counts a finished step for the step line and the run's summary.
     func record(step text: String, ok: Bool) {
         update { state in
+            state.batchInput = nil
             state.stepCount += 1
             if !ok {
                 state.failedCount += 1
@@ -209,7 +217,11 @@ final class ActivityController {
                 if let step = state.plan?.current, !(state.failedSteps ?? []).contains(step) { state.failedSteps = (state.failedSteps ?? []) + [step] }
             }
             // Never carry typed text or screen contents in the latest completed action.
-            state.previous = ok ? (PokiState.screenAction(text) ?? "Act on the screen") : nil
+            let category = PokiState.screenAction(text) ?? "Act on the screen"
+            state.previous = category
+            if state.phase == .working {
+                state.headline = ok ? category : "Failed"
+            }
         }
         justRecorded = true
     }
@@ -222,8 +234,7 @@ final class ActivityController {
         chatOwnsCompletion = false
         finishTimer?.cancel(); foldTimer?.cancel(); eventTimer?.cancel()
         if Self.runPhases.contains(state.phase) { logRun("cut off by ending the Live Activity") }
-        worker?.cancel(); worker = nil; plainWaiting = false
-        guard let activity else { return tail }
+        let ending = activity
         clearActivity()
         // A finished run or a problem stays on the Lock Screen with its final content for a while (HIG:
         // end at once, keep the outcome readable); anything else goes at once.
@@ -231,9 +242,12 @@ final class ActivityController {
             ? Self.fittedState(state).map { ActivityContent(state: $0, staleDate: nil, relevanceScore: 0) } : nil
         let policy = dismissalPolicy ?? (final == nil ? .immediate : .after(.now.addingTimeInterval(15 * 60)))
         state.guide = nil; state.pin = nil; state.since = nil; state.event = nil; state.previous = nil; state.question = nil
+        state.approval = nil; state.handoff = nil
+        state.batchInput = nil
         state.stepCount = 0; state.failedCount = 0; state.failedSteps = nil; state.endedAt = nil; state.decision = nil; state.plan = nil
         if Self.runPhases.contains(state.phase) { state.phase = .idle }
         reportOperationActive()
+        guard let activity = ending else { return tail }
         let previous = tail
         tail = Task { await previous?.value; await activity.end(final, dismissalPolicy: policy) }
         return tail
@@ -245,7 +259,6 @@ final class ActivityController {
 
     /// Takes the activity off the screen but keeps it wanted: the next work brings it back.
     private func hide() {
-        worker?.cancel(); worker = nil; plainWaiting = false
         guard let activity else { return }
         clearActivity()
         let previous = tail
@@ -275,9 +288,11 @@ final class ActivityController {
         let old = state
         change(&state)
         ActivityUpdatePolicy.settle(&state, over: old)
+        if state.phase != .working || old.phase != .working { state.batchInput = nil }
         let alert = transition(from: old)
         if state.phase == .working, let app = state.app { keepIcon(app) }
         // No idle activity where iOS's background task stands in: it comes with the work and goes with it.
+        let alreadyRunning = activity != nil
         if activity == nil, let wanted, !state.isQuiet, canStart() {
             start(deviceName: wanted)
         } else if hidesNow {
@@ -291,6 +306,9 @@ final class ActivityController {
         attention = nil
         if state.handoff == nil, state.question == nil, state.phase != .problem, old.handoff != nil || old.question != nil || old.phase == .problem { AttentionNotice.clear() }
         reportOperationActive()
+        // Activity.request already delivered this entire state. Don't spend a second update on
+        // the same snapshot, or on a runner poll which changed nothing. An alert still has to fire.
+        if alert == nil, (!alreadyRunning && activity != nil || state == old) { return }
         send(alert: alert, critical: Self.isCritical(state, after: old))
     }
     /// The hand-off or problem this change pops up for (`update` posts a banner when no activity runs).
@@ -339,6 +357,15 @@ final class ActivityController {
         if state.plan?.steps != old.plan?.steps { state.failedSteps = nil }
         // A new run of steps: from anything that is not already a run.
         let runPhases = Self.runPhases
+        if runPhases.contains(state.phase) {
+            if runPhases.contains(old.phase), let start = old.since {
+                // A runner callback describes its step's start, not a new task clock.
+                state.since = start
+            } else if state.since == nil || state.since == old.since {
+                // A previous outcome can still be on the island when the new run starts.
+                state.since = now
+            }
+        }
         if state.phase == .working, !runPhases.contains(old.phase) {
             state.stepCount = 0; state.failedCount = 0; state.failedSteps = nil; state.endedAt = nil; state.previous = nil
             state.thumbnailVersion = 0
@@ -350,7 +377,6 @@ final class ActivityController {
             // What the last run came to belongs to it.
             state.result = nil; state.task = nil
             AppLog.shared.add("activity", "run started from \(old.phase.rawValue)\(activity == nil ? " with no Live Activity" : "")")
-            if state.since == nil { state.since = now }
             // The runner's start and the agent's first step are one start.
             if !runAnnounced {
                 runAnnounced = true
@@ -422,7 +448,7 @@ final class ActivityController {
 
     /// Updates that change what the person must do or know go out at once, ahead of plain progress.
     private static func isCritical(_ state: PokiState, after old: PokiState) -> Bool {
-        state.phase != old.phase || state.approval?.id != old.approval?.id || state.decision != old.decision || state.pin != old.pin || state.question?.id != old.question?.id
+        state.phase != old.phase || state.approval?.id != old.approval?.id || state.decision != old.decision || state.pin != old.pin || state.question?.id != old.question?.id || state.handoff?.id != old.handoff?.id
     }
 
     /// A run of steps counts as finished after `finishAfter` without a new one, for an agent that does
@@ -512,6 +538,7 @@ final class ActivityController {
         runAnnounced = false
         state.endedAt = Date()
         state.previous = nil
+        state.batchInput = nil
         state.headline = "Finished"
         setEvent(.finished, "Run finished")
         let summary = state.doneLine ?? state.runTime ?? ""
@@ -572,44 +599,39 @@ final class ActivityController {
     // MARK: Sending
 
     private func send(alert: AlertConfiguration?, critical: Bool) {
-        guard activity != nil else { tally.withoutActivity += 1; return }
+        guard let id = activity?.id else { tally.withoutActivity += 1; return }
         if critical || alert != nil {
-            // Ahead of any plain progress still waiting, which this state replaces.
-            plainWaiting = false
             worker?.cancel(); worker = nil
             budget.spend(at: Self.now())
             enqueue(content(), alert: alert)
             return
         }
-        plainWaiting = true
         guard worker == nil else { return }
+        // Incoming progress updates the state under this worker; it never restarts its deadline.
+        // Keep it OUT of the ordered tail until it can send, so an approval can pass it at once.
+        let previous = tail
         worker = Task { [weak self] in
-            try? await Task.sleep(for: ActivityController.coalescing)
-            guard let self, !Task.isCancelled else { return }
+            await previous?.value
+            guard let self, !Task.isCancelled, self.activity?.id == id else { return }
             let wait = self.budget.wait(at: Self.now())
             self.tally.longestWait = max(self.tally.longestWait, wait)
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
             guard !Task.isCancelled else { return }
             self.worker = nil
-            guard self.plainWaiting else { return }
-            self.plainWaiting = false
             self.budget.spend(at: Self.now())
-            // The newest state, read now: everything since the first wait goes out as one update.
-            self.enqueue(self.content(), alert: nil, replaceable: true)
+            self.enqueue(self.content(), alert: nil)
         }
     }
 
     /// Updates go out one after another, so an alert is never overtaken by an older update.
-    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?, replaceable: Bool = false) {
+    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?) {
         guard let content, let activity else { return }
         let previous = tail
-        updateSequence &+= 1
-        let sequence = updateSequence
         let queued = Date()
         tail = Task {
             await previous?.value
-            guard self.activity?.id == activity.id, !replaceable || sequence == self.updateSequence else { return }
-            if alert != nil, content.state.phase == .approval,
+            guard self.activity?.id == activity.id else { return }
+            if content.state.phase == .approval,
                self.state.phase != .approval || self.state.approval?.id != content.state.approval?.id ||
                (content.state.approval?.expires ?? .distantPast) <= Date() {
                 return

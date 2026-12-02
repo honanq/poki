@@ -17,6 +17,7 @@
 // What moves the row on its own is a transform on the content, set once a display frame from a
 // `CADisplayLink`: a transform is not rounded to whole pixels, so 18 points a second is an even
 // glide and not a step every few frames. The scroll view's own position is left to the finger.
+import Combine
 import SwiftUI
 import UIKit
 
@@ -63,93 +64,57 @@ struct Marquee<Content: View>: View {
     }
 }
 
-/// The iOS 17 strip uses SwiftUI for layout and dragging, and a display link for motion.
+/// Value state shared by the iOS 17 strip's timer and its drag gesture.
 @MainActor
-@Observable
-final class LegacyMarqueeDriver {
-    var offset: Double = 0
+struct LegacyMarqueeDriver {
+    private(set) var offset: Double = 0
     var isDragging: Bool { dragBaseOffset != nil }
+    var isCoasting: Bool { abs(velocity) > 0.05 || abs(momentum) > 4 }
 
-    @ObservationIgnored var period: Double = 0
-    @ObservationIgnored var speed: Double = 0
-    @ObservationIgnored var running = true { didSet { updateLink() } }
-    @ObservationIgnored var active = true { didSet { if !active { cancelDrag() }; updateLink() } }
-    @ObservationIgnored var loops = true { didSet { updateLink() } }
-    @ObservationIgnored var stopped = false { didSet { if stopped { cancelDrag() }; updateLink() } }
+    private var period: Double = 0
+    private var velocity: Double = 0
+    private var momentum: Double = 0
+    private var dragBaseOffset: Double?
+    private var resumeAt: CFTimeInterval = 0
 
-    @ObservationIgnored private var link: CADisplayLink?
-    @ObservationIgnored private var lastTimestamp: CFTimeInterval = 0
-    @ObservationIgnored private var velocity: Double = 0
-    @ObservationIgnored private var momentum: Double = 0
-    @ObservationIgnored private var dragBaseOffset: Double?
-    @ObservationIgnored private var resumeAt: CFTimeInterval = 0
-    @ObservationIgnored private var initializedStart = false
-
-    private final class DisplayTarget: NSObject {
-        weak var driver: LegacyMarqueeDriver?
-        init(_ driver: LegacyMarqueeDriver) { self.driver = driver }
-        @objc func tick(_ link: CADisplayLink) {
-            MainActor.assumeIsolated { driver?.tick(link) }
-        }
-    }
-
-    func attach() {
-        guard link == nil else { updateLink(); return }
-        let displayLink = CADisplayLink(target: DisplayTarget(self), selector: #selector(DisplayTarget.tick(_:)))
-        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-        displayLink.add(to: .main, forMode: .common)
-        link = displayLink
-        updateLink()
-    }
-
-    func detach() {
-        link?.invalidate()
-        link = nil
-        lastTimestamp = 0
+    mutating func interrupt() {
         cancelDrag()
         momentum = 0
         velocity = 0
+        resumeAt = 0
     }
 
-    func setPeriod(_ newPeriod: Double, initialStart: Double) {
+    mutating func setPeriod(_ newPeriod: Double, initialStart: Double) {
         guard newPeriod.isFinite, newPeriod > 0 else { return }
+        let initial = period == 0
         period = newPeriod
-        if !initializedStart {
-            initializedStart = true
-            offset = wrapped(initialStart)
-        } else {
-            offset = wrapped(offset)
-        }
-        updateLink()
+        offset = wrapped(initial ? initialStart : offset)
     }
 
-    func dragChanged(translationWidth: CGFloat, translationHeight: CGFloat) {
+    mutating func dragChanged(translationWidth: CGFloat, translationHeight: CGFloat) {
         if dragBaseOffset == nil {
             guard abs(translationWidth) >= abs(translationHeight) * 0.7 else { return }
             dragBaseOffset = offset
             velocity = 0
             momentum = 0
-            updateLink()
         }
         guard let base = dragBaseOffset else { return }
         offset = wrapped(base - Double(translationWidth))
     }
 
-    func dragEnded(translationWidth: CGFloat, predictedEndWidth: CGFloat) {
+    mutating func dragEnded(translationWidth: CGFloat, predictedEndWidth: CGFloat) {
         guard dragBaseOffset != nil else { return }
         dragBaseOffset = nil
         let extra = Double(predictedEndWidth - translationWidth)
         momentum = max(-1400, min(1400, -extra * 3.5))
         resumeAt = CACurrentMediaTime() + MarqueeScrollView.rest
-        updateLink()
     }
 
     // SwiftUI resets GestureState on cancellation, when DragGesture.onEnded is not called.
-    func cancelDrag() {
+    mutating func cancelDrag() {
         guard isDragging else { return }
         dragBaseOffset = nil
         resumeAt = 0
-        updateLink()
     }
 
     func wrapped(_ value: Double) -> Double {
@@ -159,52 +124,21 @@ final class LegacyMarqueeDriver {
         return x
     }
 
-    private func updateLink() {
-        guard let link else { return }
-        let needed = active && loops && period > 0 && !stopped && !isDragging
-            && (running || abs(velocity) > 0.05 || abs(momentum) > 4)
-        if link.isPaused != !needed {
-            link.isPaused = !needed
-            lastTimestamp = 0
-        }
-    }
-
-    private func tick(_ link: CADisplayLink) {
-        let now = link.timestamp
-        let dt = lastTimestamp > 0 ? min(max(0, now - lastTimestamp), 0.1) : 0
-        lastTimestamp = now
-        guard loops, period > 0, dt > 0 else { return }
-        step(dt: dt, now: now)
-    }
-
-    func step(dt: Double, now: CFTimeInterval) {
-        guard loops, period > 0, dt > 0 else { return }
-        if isDragging || stopped {
-            velocity = 0
-            momentum = 0
-            return
-        }
+    mutating func step(dt: Double, now: CFTimeInterval, speed: Double) {
+        guard !isDragging, period > 0, dt > 0 else { return }
         if abs(momentum) > 4 {
             offset = wrapped(offset + momentum * dt)
             momentum *= exp(-dt * 4.5)
-            if abs(momentum) <= 4 {
-                momentum = 0
-                if !running { updateLink() }
-            }
+            if abs(momentum) <= 4 { momentum = 0 }
             return
         }
-        let target = (running && now >= resumeAt) ? speed : 0
+        let target = now >= resumeAt ? speed : 0
         velocity += (target - velocity) * dt * 3
         if target == 0, abs(velocity) <= 0.05 {
             velocity = 0
-            if !running { updateLink() }
             return
         }
         offset = wrapped(offset + velocity * dt)
-    }
-
-    isolated deinit {
-        link?.invalidate()
     }
 }
 
@@ -220,6 +154,7 @@ struct LegacySwiftUIMarquee: View {
     var content: AnyView
 
     @State private var driver = LegacyMarqueeDriver()
+    @State private var foreground = false
     @GestureState private var dragRecognized = false
     @State private var singleWidth: CGFloat = 0
     @State private var stripHeight: CGFloat = 48
@@ -246,14 +181,15 @@ struct LegacySwiftUIMarquee: View {
             // (`Color.clear` fills only the proposed viewport width), and draw the wider repeated
             // strip inside an `.overlay(alignment: .leading)` so `.fixedSize()` can NEVER expand
             // the enclosing HomePage / ChatView ZStack width.
-            // Reading `driver.offset` is isolated inside `LegacyMarqueeStrip` so 60Hz ticks do NOT
-            // re-evaluate the parent view, probe GeometryReaders, or edgeMask every frame.
+            // Only the strip reads the motion state while drawing a frame.
             Color.clear
                 .frame(maxWidth: .infinity)
                 .frame(height: max(48, stripHeight))
                 .overlay(alignment: .leading) {
                     LegacyMarqueeStrip(
-                        driver: driver,
+                        driver: $driver,
+                        speed: running ? speed : 0,
+                        active: foreground && active && !stopped,
                         spacing: spacing,
                         start: start,
                         period: period,
@@ -269,6 +205,7 @@ struct LegacySwiftUIMarquee: View {
                     DragGesture(minimumDistance: 8, coordinateSpace: .local)
                         .updating($dragRecognized) { _, recognized, _ in recognized = true }
                         .onChanged { value in
+                            guard active, !stopped else { return }
                             driver.dragChanged(translationWidth: value.translation.width, translationHeight: value.translation.height)
                         }
                         .onEnded { value in
@@ -278,11 +215,19 @@ struct LegacySwiftUIMarquee: View {
                 .onChange(of: dragRecognized) { _, recognized in
                     if !recognized { driver.cancelDrag() }
                 }
-                .background {
-                    LegacyMarqueeClock(driver: driver, speed: speed, running: running,
-                                       active: active, stopped: stopped)
-                        .allowsHitTesting(false)
+                // Some iOS 17 hosts have no UIWindowScene or usable SwiftUI scenePhase. The
+                // strip owns its clock; application notifications only suspend/resume it.
+                .onAppear { foreground = UIApplication.shared.applicationState == .active }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                    foreground = true
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                    foreground = false
+                }
+                .onChange(of: foreground && active && !stopped) { _, enabled in
+                    if !enabled { driver.interrupt() }
+                }
+                .onDisappear { driver.interrupt() }
         }
     }
 
@@ -316,52 +261,6 @@ struct LegacySwiftUIMarquee: View {
     }
 }
 
-/// An iOS 17 hosting view can have an inactive SwiftUI scenePhase even in a visible window.
-/// Bind the link to the viewport's own scene, not to one of its moving copies.
-private struct LegacyMarqueeClock: UIViewRepresentable {
-    let driver: LegacyMarqueeDriver
-    let speed: Double
-    let running: Bool
-    let active: Bool
-    let stopped: Bool
-
-    final class ClockView: UIView {
-        weak var driver: LegacyMarqueeDriver?
-        private weak var observedScene: UIWindowScene?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            let center = NotificationCenter.default
-            if let old = observedScene {
-                center.removeObserver(self, name: UIScene.didActivateNotification, object: old)
-                center.removeObserver(self, name: UIScene.willDeactivateNotification, object: old)
-            }
-            observedScene = window?.windowScene
-            guard let scene = observedScene else { driver?.detach(); return }
-            center.addObserver(self, selector: #selector(activate), name: UIScene.didActivateNotification, object: scene)
-            center.addObserver(self, selector: #selector(deactivate), name: UIScene.willDeactivateNotification, object: scene)
-            if scene.activationState == .foregroundActive { driver?.attach() } else { driver?.detach() }
-        }
-
-        @objc private func activate(_ note: Notification) { driver?.attach() }
-        @objc private func deactivate(_ note: Notification) { driver?.detach() }
-    }
-
-    func makeUIView(context: Context) -> ClockView {
-        let view = ClockView()
-        view.driver = driver
-        view.isUserInteractionEnabled = false
-        return view
-    }
-
-    func updateUIView(_ uiView: ClockView, context: Context) {
-        driver.speed = speed
-        driver.running = running
-        driver.active = active
-        driver.stopped = stopped
-    }
-}
-
 private struct LegacySizeProbe: UIViewRepresentable {
     var onMeasure: (CGSize) -> Void
 
@@ -391,7 +290,14 @@ private struct LegacySizeProbe: UIViewRepresentable {
 }
 
 private struct LegacyMarqueeStrip: View {
-    var driver: LegacyMarqueeDriver
+    private struct Clock: Equatable {
+        let speed: Double
+        let interval: TimeInterval
+    }
+
+    @Binding var driver: LegacyMarqueeDriver
+    var speed: Double
+    var active: Bool
     var spacing: CGFloat
     var start: CGFloat
     var period: Double
@@ -400,7 +306,9 @@ private struct LegacyMarqueeStrip: View {
     var onMeasure: (CGSize) -> Void
 
     var body: some View {
-        let displayed = driver.wrapped(driver.offset)
+        // nil means no subscription. Zero still lets a user's flick come to rest.
+        let needsFrames = active && period > 0 && !driver.isDragging && (speed != 0 || driver.isCoasting)
+        let clock = needsFrames ? Clock(speed: speed, interval: 1.0 / (DeviceStrain.shared.lowPower ? 24 : 60)) : nil
         HStack(spacing: spacing) {
             ForEach(0..<copyCount, id: \.self) { index in
                 if index == 0 {
@@ -412,7 +320,19 @@ private struct LegacyMarqueeStrip: View {
             }
         }
         .fixedSize()
-        .offset(x: period > 0 ? -CGFloat(period + displayed) : -start)
+        .offset(x: period > 0 ? -CGFloat(period + driver.offset) : -start)
+        .task(id: clock) { @MainActor in
+            guard let clock else { return }
+            var last = CACurrentMediaTime()
+            let frames = Timer.publish(every: clock.interval, on: .main, in: .common).autoconnect()
+            for await _ in frames.values {
+                guard !Task.isCancelled else { return }
+                let now = CACurrentMediaTime()
+                // Timer deliveries can coalesce; never replay a suspension as one huge frame.
+                driver.step(dt: min(now - last, 0.1), now: now, speed: clock.speed)
+                last = now
+            }
+        }
     }
 }
 

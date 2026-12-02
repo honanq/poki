@@ -80,11 +80,7 @@ final class MarqueeLayoutTests: XCTestCase {
     }
 
     func testLegacyDriverAutoScrollsHandlesDragAndWrapsBothDirections() {
-        let driver = LegacyMarqueeDriver()
-        driver.speed = 20
-        driver.running = true
-        driver.active = true
-        driver.loops = true
+        var driver = LegacyMarqueeDriver()
         driver.setPeriod(500, initialStart: 64)
         XCTAssertEqual(driver.offset, 64, accuracy: 0.01)
 
@@ -92,7 +88,7 @@ final class MarqueeLayoutTests: XCTestCase {
         var now: CFTimeInterval = 100
         for _ in 0..<60 {
             now += 1.0 / 60.0
-            driver.step(dt: 1.0 / 60.0, now: now)
+            driver.step(dt: 1.0 / 60.0, now: now, speed: 20)
         }
         XCTAssertGreaterThan(driver.offset, 68, "Auto-scroll must advance offset smoothly")
 
@@ -106,11 +102,19 @@ final class MarqueeLayoutTests: XCTestCase {
         driver.dragEnded(translationWidth: 100, predictedEndWidth: 20)
         XCTAssertFalse(driver.isDragging)
         let afterRelease = driver.offset
-        driver.step(dt: 0.05, now: now + 0.05)
+        driver.step(dt: 0.05, now: now + 0.05, speed: 20)
         XCTAssertNotEqual(driver.offset, afterRelease, "Flick momentum must keep gliding after release")
     }
 
-    func testLegacyVisiblePillMovesOnDisplayFramesWithoutTouch() throws {
+    func testLowPowerAloneDoesNotDisableTheLegacyRows() throws {
+        try XCTSkipIf(PerfSwitch.on(.pillsStill), "The performance override deliberately stops the rows")
+        XCTAssertNotNil(HomeMotion.pillRestReason(reduceMotion: true, hot: false, lowPower: true))
+        XCTAssertNotNil(HomeMotion.pillRestReason(reduceMotion: false, hot: true, lowPower: true))
+        let lowPowerOnly = HomeMotion.pillRestReason(reduceMotion: false, hot: false, lowPower: true)
+        if #available(iOS 18, *) { XCTAssertNotNil(lowPowerOnly) } else { XCTAssertNil(lowPowerOnly) }
+    }
+
+    func testLegacyVisiblePillMovesWithoutTouch() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
         let window = UIWindow(windowScene: scene)
@@ -124,35 +128,84 @@ final class MarqueeLayoutTests: XCTestCase {
         defer { window.isHidden = true; window.rootViewController = nil }
 
         // Wait for the measured strip and its repeated copies, not just its initial placement.
-        XCTAssertTrue(waitUntil { Self.markers(in: window).count >= 3 })
+        await assertEventually { Self.markers(in: window).count >= 3 }
         let pill = try XCTUnwrap(Self.markers(in: window).first {
             $0.convert($0.bounds, to: window).contains(CGPoint(x: window.bounds.midX, y: $0.convert($0.bounds, to: window).midY))
         })
         let start = pill.convert(.zero, to: window).x
-        XCTAssertTrue(waitUntil {
+        await assertEventually("The same rendered pill should move left while the actual window is active") {
             let distance = start - pill.convert(.zero, to: window).x
             return pill.window === window && distance > 3 && distance < 60
-        }, "The same rendered pill should move left while the actual window is active")
+        }
     }
 
-    func testLegacyInterruptedDragReleasesClockOnReturn() {
-        let driver = LegacyMarqueeDriver()
-        driver.speed = 20
+    func testLegacyRowInSceneLessWindowPausesAndResumesWithoutTouch() async throws {
+        let previousPower = DeviceStrain.shared.lowPower
+        DeviceStrain.shared.lowPower = true
+        defer { DeviceStrain.shared.lowPower = previousPower }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 375, height: 96))
+        window.windowScene = nil
+        let playback = Playback()
+        let host = UIHostingController(rootView: PlaybackRow(playback: playback))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        window.layoutIfNeeded()
+        XCTAssertNil(window.windowScene, "The previous display link detached in this configuration")
+        await assertEventually { Self.markers(in: window).count >= 3 }
+        let pill = try XCTUnwrap(Self.markers(in: window).first { $0.convert($0.bounds, to: window).midX > 0 })
+        func x() -> CGFloat { pill.convert(.zero, to: window).x }
+
+        let initial = x()
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(x(), initial, accuracy: 0.5, "A row configured not to run must not move")
+        playback.running = true
+        await assertEventually("The bottom row must move right without a drag, even in Low Power Mode") { x() > initial + 3 }
+
+        playback.stopped = true // Opening a shortcut menu must freeze the same pill in place.
+        try await Task.sleep(for: .milliseconds(100))
+        let paused = x()
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(x(), paused, accuracy: 0.5)
+        playback.stopped = false
+        await assertEventually { x() > paused + 3 }
+        XCTAssertTrue(pill.window === window, "Measure one rendered copy, not initial layout or replacement")
+    }
+
+    @Observable private final class Playback {
+        var running = false
+        var stopped = false
+    }
+
+    private struct PlaybackRow: View {
+        let playback: Playback
+
+        var body: some View {
+            LegacySwiftUIMarquee(speed: -18, spacing: 8, start: 64, edgeFade: 32,
+                                 running: playback.running, active: true, loops: true, stopped: playback.stopped,
+                                 content: AnyView(Button("Shortcut") {}.frame(width: 480, height: 48)
+                                    .background(PositionMarker())))
+        }
+    }
+
+    func testLegacyInterruptedDragReleasesOffsetOnReturn() {
+        var driver = LegacyMarqueeDriver()
         driver.setPeriod(500, initialStart: 64)
-        driver.attach()
-        defer { driver.detach() }
         driver.dragChanged(translationWidth: 12, translationHeight: 0)
         XCTAssertTrue(driver.isDragging)
         let held = driver.offset
-        driver.detach() // Losing the foreground need not deliver DragGesture.onEnded.
-        driver.attach()
+        driver.step(dt: 0.1, now: 10, speed: 20)
+        XCTAssertEqual(driver.offset, held, "Ticks must not fight a drag")
+        driver.interrupt() // Losing the foreground need not deliver DragGesture.onEnded.
         XCTAssertFalse(driver.isDragging)
-        XCTAssertTrue(waitUntil { driver.offset > held + 3 })
+        driver.step(dt: 0.1, now: 11, speed: 20)
+        XCTAssertGreaterThan(driver.offset, held)
 
         driver.dragChanged(translationWidth: 12, translationHeight: 0)
         let cancelled = driver.offset
         driver.cancelDrag()
-        XCTAssertTrue(waitUntil { driver.offset > cancelled + 3 })
+        driver.step(dt: 0.1, now: 12, speed: 20)
+        XCTAssertGreaterThan(driver.offset, cancelled)
     }
 
     private struct PositionMarker: UIViewRepresentable {
@@ -166,12 +219,13 @@ final class MarqueeLayoutTests: XCTestCase {
         return view.subviews.flatMap { markers(in: $0) }
     }
 
-    private func waitUntil(_ condition: () -> Bool) -> Bool {
+    private func assertEventually(_ message: String = "", file: StaticString = #filePath, line: UInt = #line,
+                                  _ condition: () -> Bool) async {
         let deadline = CACurrentMediaTime() + 3
         while !condition(), CACurrentMediaTime() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            try? await Task.sleep(for: .milliseconds(20))
         }
-        return condition()
+        XCTAssertTrue(condition(), message, file: file, line: line)
     }
 
     func testLegacySwiftUIMarqueeDoesNotExpandParentContainerWidth() {

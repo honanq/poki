@@ -2431,6 +2431,12 @@ final class AppModel {
         }
     }
 
+    /// Position acknowledged by the runner during a batch, not completion of the tool or plan.
+    func chatBatchInput(index: Int, total: Int, nestedStep: Int?) {
+        guard chatTaskActive, index >= 0, index < total, total > 1 || nestedStep != nil else { return }
+        activity.reportBatchInput(action: index + 1, total: total, nestedStep: nestedStep.map { $0 + 1 })
+    }
+
     /// The chat's model published its plan: the Live Activity counts the same steps as the chat and
     /// says the one under way in the plan's words. A later report_plan that leaves out the title or
     /// the recipient keeps the first one's.
@@ -2641,6 +2647,8 @@ final class AppModel {
         approvals.append(approval)
         cancelLiveActivityReturn()
         if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
+        // A model confirmation describes a category only. Don't attach a screenshot from a previous step.
+        if approval.id.hasPrefix("confirmation-") { activity.clearThumbnail() }
         log.add("approval", "requested \(approval.id) in \(approval.app): \(approval.summary); Live Activity \(activity.isRunning ? "running" : "NOT running: \(activity.lastError ?? "no error")")")
         let caller = currentCaller
         activity.update { $0.phase = .approval; $0.approval = approval; $0.headline = "Allow this step?"; $0.caller = caller }
@@ -2658,6 +2666,11 @@ final class AppModel {
         } else {
             ApprovalNotice.post(approval, after: 0)
         }
+    }
+
+    func confirmChatStep(_ operation: Harness.ConfirmationOperation, localTask: String) async -> Bool {
+        guard approvalMode == .confirm else { return false }
+        return await core.confirmChatStep(summary: operation.label, localTask: localTask, waiting: VoiceModel.approvalWait)
     }
 
     /// A connector's step (Settings › Connectors) asks with the same approval as a step on the phone.
@@ -2762,6 +2775,8 @@ final class AppModel {
     /// collapse, and awaiting resolution before the intent returns prevents RunningBoard from
     /// suspending Poki before PokiCore receives the decision.
     func decide(_ decision: ApprovalDecision) async {
+        // The explicit confirmation tool never offers Don't Ask Again, including on stale notifications.
+        guard !decision.stopAsking || !decision.approvalID.hasPrefix("confirmation-") else { return }
         // Don’t Ask Again is the owner's word about all later steps too, so it counts for a card whose
         // approval has already ended.
         if decision.stopAsking { turnApprovalsOff() }

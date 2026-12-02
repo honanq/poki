@@ -252,19 +252,14 @@ extension PokiState {
     }
 
     var operationHeadline: String {
-        if ActivityWords.statusLines.contains(headline) || headline == "Waiting for Split View" { return headline }
+        if ActivityWords.statusLines.contains(headline) || headline == "Waiting for Split View" || headline == "Failed" { return headline }
         return Self.screenAction(headline) ?? "Act on the screen"
     }
 
-    /// What the run is doing, worded so a glance at the island says which part of the task this is
-    /// (ESP-467): the plan's step under way in the model's words, else the task's name, else a line of
-    /// Poki's own ("Thinking"). Never the action under it ("Tap “Send”"): on its own that says nothing
-    /// about the task. nil when none of these is known.
-    var doing: String? {
-        if headline == "Waiting for Split View" { return String(activity: "Waiting for Split View") }
+    /// The plan gives context below the action; its current step may remain unchanged for many calls.
+    private var planContext: String? {
         if let words = taskWords { return words }
         if let to = plan?.to?.nonBlank { return String(activity: "Poki’s messaging \(to)") }
-        if ActivityWords.statusLines.contains(headline) { return ActivityWords.local(headline) }
         return nil
     }
 
@@ -336,7 +331,7 @@ extension PokiState {
             let inApp = app.flatMap { $0.isEmpty || $0 == "unknown" ? nil : $0 }
             let name = AppName.display(inApp) ?? (voice != nil ? String(activity: "Voice") : nil)
             let progressText: String? = {
-                if let plan, plan.total > 0, let current = planNumber { return "\(current)/\(plan.total)" }
+                if let plan, plan.total > 1, let current = planNumber { return "\(current)/\(plan.total)" }
                 return nil
             }()
             let kicker: String? = {
@@ -349,17 +344,31 @@ extension PokiState {
             }()
             // A finished call advances the execution count; only report_plan advances the plan.
             let completed = max(0, stepCount - failedCount)
-            let latest = previous.flatMap(Self.screenAction).map(ActivityWords.local)
-                ?? ActivityWords.local(failedCount > 0 ? "Failed" : "Act on the screen")
-            let stepDetail = stepCount > 0 ? "✓ \(completed) · \(latest)"
-                : Self.screenAction(headline).map(ActivityWords.local)
+            let current = Self.screenAction(headline).map(ActivityWords.local)
+            let last = previous.flatMap(Self.screenAction).map(ActivityWords.local)
+            let failed = headline == "Failed"
+            let latest = failed ? ActivityWords.local("Failed")
+                : current ?? last ?? ActivityWords.local(failedCount > 0 ? "Failed" : "Act on the screen")
+            let title: String
+            let batch = phase == .working ? batchInput : nil
+            if headline == "Waiting for Split View" {
+                title = String(activity: "Waiting for Split View")
+            } else if let batch {
+                // The position of acknowledged input, not the plan index or a count of successful calls.
+                let nested = batch.nestedStep.map { " ↳\($0)" } ?? ""
+                title = "\(batch.action)/\(batch.total)\(nested) · \(latest)"
+            } else if stepCount > 0 {
+                title = "✓ \(completed) · \(latest)"
+            } else {
+                title = current ?? (ActivityWords.statusLines.contains(headline) ? ActivityWords.local(headline) : StatusWord.running.text)
+            }
             return ActivityFace(
                 symbol: voice != nil ? "waveform" : "hand.tap.fill",
                 bear: .phone, size: .working,
-                kicker: kicker,
+                kicker: batch == nil ? kicker : (["✓ \(completed)", name].compactMap { $0 }.joined(separator: " · ")),
                 meta: since.map { ActivityFace.Meta.elapsed($0) } ?? ActivityFace.Meta.none,
-                content: doing ?? StatusWord.running.text,
-                subtitle: stepDetail,
+                content: title,
+                subtitle: failed ? last : planContext,
                 bottom: .progress(line: name != nil || plan != nil || stepCount > 0, stop: true),
                 thumbnail: hasThumbnail ? .large : .none,
                 compact: stepCount > 0 ? .operations(completed: completed, action: latest)
@@ -390,13 +399,15 @@ extension PokiState {
         case .done:
             // Done once: over what the run came to where that is known, else as the title.
             let line = doneLine
+            let progress = stepCount > 0 ? "✓ \(max(0, stepCount - failedCount))" : nil
+            let detail = [progress, runTime].compactMap { $0 }.joined(separator: " · ")
             return ActivityFace(
                 symbol: "checkmark.circle.fill",
                 bear: .done, size: .low,
                 kicker: line == nil ? nil : StatusWord.done.text,
                 meta: .symbol("checkmark", .accent), lockMeta: ActivityFace.Meta.none,
                 content: line ?? StatusWord.done.text,
-                subtitle: runTime,
+                subtitle: detail.nonBlank,
                 bottom: .none,
                 thumbnail: hasThumbnail ? .large : .none,
                 compact: .symbol("checkmark", .accent))

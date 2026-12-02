@@ -23,6 +23,7 @@ final class PiLoop {
     let model: Model
     let sessionID: String
     let inSplitView: Bool
+    private let approvalStorage: PokiStorage
     private let agent: Agent
     private let toolVariants: [ToolVariant]
     private let toolPolicy = ToolPolicy()
@@ -148,7 +149,9 @@ final class PiLoop {
     }
 
     init(provider: ModelProvider, model: Model, sessionID: String, tools: [ToolSpec], inSplitView: Bool = false, carrying messages: [AgentMessage] = [],
+         approvalStorage: PokiStorage = .live,
          perform: @escaping @MainActor (ToolCall) async -> PokiCore.ToolAnswer) {
+        self.approvalStorage = approvalStorage
         self.provider = provider
         self.model = model
         self.sessionID = sessionID
@@ -184,7 +187,7 @@ final class PiLoop {
                 // loop: the arguments have sorted keys, and the screen has no clock or read time in it.
                 if spec.name == Harness.countedScrollReplyTool, !answer.isError {
                     gate.end(.waitingForReply)
-                } else if answer.automationAuthorizationDeclined {
+                } else if Harness.authorizationDeclined(answer, tool: spec.name) {
                     gate.end(.authorizationDeclined)
                 } else if spec.name == Harness.askUser.name || answer.waitingForOwner {
                     stall.reset()
@@ -213,6 +216,7 @@ final class PiLoop {
                                                                 includeCountedScroll: true,
                                                                 includeCountedScrollReply: true,
                                                                 includeAskUser: true,
+                                                                approvalStorage: approvalStorage,
                                                                 resultCardMode: .all),
                                      messages: messages),
             streamFn: { model, transcript, options in
@@ -305,6 +309,7 @@ final class PiLoop {
                                                 includeCountedScroll: currentPolicy.countedScroll,
                                                 includeCountedScrollReply: currentPolicy.countedScrollReply,
                                                 includeAskUser: currentPolicy.askUser,
+                                                approvalStorage: approvalStorage,
                                                 resultCardMode: currentPolicy.resultCardMode) + shelf.tools
                 var context = request.context
                 context.tools = tools
@@ -366,6 +371,7 @@ final class PiLoop {
                                           includeCountedScroll: includeCountedScroll,
                                           includeCountedScrollReply: includeCountedScrollReply,
                                           includeAskUser: includeAskUser,
+                                          approvalStorage: approvalStorage,
                                           resultCardMode: resultCardMode) + shelf.tools
         use(instructions)
         let turns = Counter()
@@ -458,6 +464,7 @@ final class PiLoop {
                                                    includeCountedScroll: Bool,
                                                    includeCountedScrollReply: Bool,
                                                    includeAskUser: Bool,
+                                                   approvalStorage: PokiStorage,
                                                    resultCardMode: Harness.ResultCardMode) -> [AgentTool] {
         variants.compactMap { variant in
             let tool: AgentTool
@@ -473,6 +480,7 @@ final class PiLoop {
             if tool.name == "count_messages", !includeCountedScroll { return nil }
             if tool.name == Harness.countedScrollReplyTool, !(includeCountedScroll && includeCountedScrollReply) { return nil }
             if tool.name == Harness.askUser.name, !includeAskUser { return nil }
+            if tool.name == Harness.confirmationName, !includeAskUser || ApprovalClassifier.mode(in: approvalStorage) != .confirm { return nil }
             return tool
         }
     }

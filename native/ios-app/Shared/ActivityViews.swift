@@ -164,7 +164,7 @@ struct LockScreenCard: View {
                     bearMiddle: CGPoint(x: face.bear.middle.x, y: face.bear.middle.y))
         }
         .animation(dimmed ? nil : ActivityMotion.phase, value: face.bear)
-        .animation(dimmed ? nil : ActivityMotion.step, value: face.content)
+        .animation(dimmed || face.bottom.isProgress ? nil : ActivityMotion.step, value: face.content)
         .accessibilityElement(children: .contain)
     }
 
@@ -315,7 +315,7 @@ struct IslandBottom: View {
         .environment(\.colorScheme, .dark)
         .animation(dimmed ? nil : ActivityMotion.phase, value: face.talkGlow)
         .animation(dimmed ? nil : ActivityMotion.phase, value: face.bear)
-        .animation(dimmed ? nil : ActivityMotion.step, value: face.content)
+        .animation(dimmed || face.bottom.isProgress ? nil : ActivityMotion.step, value: face.content)
     }
 
     @ViewBuilder private func words(_ palette: ActivityPalette) -> some View {
@@ -680,7 +680,7 @@ private struct Title: View {
                 .lineLimit(lines).minimumScaleFactor(large ? 0.65 : 0.8)
                 .lineSpacing(lines > 1 ? 1 : 0)
                 .fixedSize(horizontal: false, vertical: lines > 1)
-                .contentTransition(.interpolate)
+                .contentTransition(face.bottom.isProgress ? .identity : .interpolate)
                 .frame(height: lines > 1 ? nil : large ? 30 : stepLike ? 24 : 25, alignment: .leading)
         }
     }

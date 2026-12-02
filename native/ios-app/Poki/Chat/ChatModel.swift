@@ -138,6 +138,14 @@ struct ChatQuestion: Equatable, Codable {
         self.id = id; self.text = text; self.options = options; self.suggested = suggested; self.other = other; self.state = state; self.foundApps = foundApps
     }
 
+    /// Bare binary labels do not tell us whether this is a preference or permission. Never infer a grant.
+    var hasUnqualifiedBinaryOptions: Bool {
+        let labels = Set(options.map { $0.label.lowercased().replacingOccurrences(of: "’", with: "'") })
+        return options.count == 2 && [["yes", "no"], ["是", "否"], ["允许", "不允许"],
+                                      ["允許", "不允許"], ["allow", "don't allow"], ["allow", "deny"],
+                                      ["确认", "取消"], ["確認", "取消"]].contains { Set($0) == labels }
+    }
+
     /// True when the question or any option asks the owner for a password, passcode, PIN,
     /// verification or one-time code, payment card number, or account credentials.
     var requestsSecretOrCredential: Bool {
@@ -1136,8 +1144,10 @@ final class ChatModel {
                           tools: Harness.toolSpecs(inSplitView: inSplitView, includeScreenHistory: true,
                                                    includeMemoryAttribution: true,
                                                    includeAskUser: asks && !inSplitView,
+                                                   includeConfirmation: true, // Pi filters its long-lived variants per request.
                                                    resultCardMode: .all),
-                          inSplitView: inSplitView, carrying: changedWorkspace ? [] : loop?.messages ?? []) { [weak self] call in
+                          inSplitView: inSplitView, carrying: changedWorkspace ? [] : loop?.messages ?? [],
+                          approvalStorage: app.storage) { [weak self] call in
             guard let self else { return PokiCore.ToolAnswer(text: "Task stopped. Action not executed.", jpeg: nil, isError: true) }
             return await self.perform(call)
         }
@@ -1468,6 +1478,7 @@ final class ChatModel {
                                              includeCountedScrollReply: kind == .poki && messageScroll != nil,
                                              includePersonalContext: SensesContext.offered,
                                              includeAskUser: taskAsks,
+                                             includeConfirmation: app.approvalMode == .confirm,
                                              resultCardMode: taskResultCardMode)
             do {
                 turn = try await client.next(instructions: Harness.historyInstructions(instructions, allowed: HistoryCapture.agentQueryAllowed),
@@ -1501,7 +1512,7 @@ final class ChatModel {
                     let answer = await perform(call)
                     client.answer(call, call.name == "screen_history"
                         ? HistoryCapture.validateAgentAnswer(answer, revision: revision) : answer)
-                    authorizationDeclined = answer.automationAuthorizationDeclined
+                    authorizationDeclined = Harness.authorizationDeclined(answer, tool: call.name)
                 }
                 if stopped { return false }
                 if countedScrollReplyQuestion != nil {
@@ -1632,6 +1643,17 @@ final class ChatModel {
             showPlan(steps, current: current, title: title, to: to)
             if let title { nameTask(title) }
             return PokiCore.ToolAnswer(text: Harness.planPublished, jpeg: nil, isError: false)
+        case Harness.confirmationName:
+            guard kind == .poki, taskAsks, running, !stopAsked, taskResult == nil,
+                  app.approvalMode == .confirm, args.count == 1,
+                  let raw = args["operation"] as? String, let operation = Harness.ConfirmationOperation(rawValue: raw) else {
+                return PokiCore.ToolAnswer(text: "No permission: confirmation is unavailable or the operation is invalid. Nothing was authorized.", jpeg: nil, isError: true)
+            }
+            let allowed = await app.confirmChatStep(operation, localTask: localTask)
+            guard allowed, sessionID == session, runToken == taskToken, !stopAsked, !Task.isCancelled else {
+                return PokiCore.ToolAnswer(text: "Permission not granted. Stop; no action was sent.", jpeg: nil, isError: true)
+            }
+            return PokiCore.ToolAnswer(text: "The owner allowed you to continue with this operation. No action was sent; device and connector approvals still apply.", jpeg: nil, isError: false)
         case "ask_user":
             guard taskAsks else {
                 return PokiCore.ToolAnswer(text: secretQuestionRefusals >= 2 ? Harness.secretQuestionDisabled : Harness.invalidQuestion,
@@ -1649,6 +1671,9 @@ final class ChatModel {
                     return PokiCore.ToolAnswer(text: Harness.secretQuestionDisabled, jpeg: nil, isError: true)
                 }
                 return PokiCore.ToolAnswer(text: Harness.secretQuestionRefused, jpeg: nil, isError: true)
+            }
+            if app.approvalMode == .confirm, question.hasUnqualifiedBinaryOptions, args["purpose"] as? String != "choice" {
+                return PokiCore.ToolAnswer(text: "No question was posted. For permission to perform a consequential operation call request_confirmation. For a genuine preference or missing fact, repeat ask_user with purpose: choice. No permission has been given.", jpeg: nil, isError: true)
             }
             return await ask(question.sanitizingApps(allowedFromFindApp: taskFoundApps))
         case "count_messages":
@@ -1766,6 +1791,7 @@ final class ChatModel {
                                              expectedApps: expectedSplitViewApps, localTask: localTask,
                                              offeredMemoryIDs: Set(offeredMemories.map(\.id))) { [weak self, notesByAction] index, step, skill in
                 guard let self, self.runToken == taskToken, !self.stopAsked, notesByAction.indices.contains(index) else { return }
+                self.app.chatBatchInput(index: index, total: notesByAction.count, nestedStep: step)
                 let action = notesByAction[index]
                 let ids = step.map { action.steps[$0] ?? [] } ?? action.direct
                 self.recordMemoryUse(ids, skill: skill)

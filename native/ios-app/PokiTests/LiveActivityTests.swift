@@ -309,7 +309,7 @@ final class LiveActivityTests: XCTestCase {
     }
 
     /// A plan names the goal. Its fraction is never a count of completed screen calls.
-    func testWorkingFaceShowsPlanProgressAndCurrentStep() {
+    func testWorkingFaceShowsActualExecutionOverPlanContext() {
         let start = Date(timeIntervalSince1970: 1_000_000)
         var state = PokiState(phase: .working, headline: "Tap “Send”", thumbnailVersion: 0)
         state.app = "Messages"
@@ -321,23 +321,23 @@ final class LiveActivityTests: XCTestCase {
         let planned = state.face
         XCTAssertEqual(planned.kicker, "Messages · 2/5")
         XCTAssertEqual(planned.compact, .operations(completed: 7, action: ActivityWords.local("Tap")))
-        XCTAssertEqual(planned.content, "Open the chat")
-        XCTAssertEqual(planned.subtitle, "✓ 7 · \(ActivityWords.local("Tap"))")
+        XCTAssertEqual(planned.content, "✓ 7 · \(ActivityWords.local("Tap"))")
+        XCTAssertEqual(planned.subtitle, "Open the chat")
         XCTAssertEqual(planned.bottom, .progress(line: true, stop: true))
 
         state.plan = nil
         let unplanned = state.face
         XCTAssertEqual(unplanned.kicker, "Messages")
         XCTAssertEqual(unplanned.compact, planned.compact)
-        XCTAssertEqual(unplanned.content, StatusWord.running.text)
-        XCTAssertEqual(unplanned.subtitle, planned.subtitle)
+        XCTAssertEqual(unplanned.content, planned.content)
+        XCTAssertNil(unplanned.subtitle)
         XCTAssertEqual(unplanned.bottom, .progress(line: true, stop: true))
 
         state.phase = .done
         state.endedAt = start.addingTimeInterval(84)
         state.plan = .init(steps: ["Open Messages", "Send it"], current: 2, title: "Text Mom")
         XCTAssertEqual(state.face.content, "Text Mom")
-        XCTAssertEqual(state.face.subtitle, "Took 1:24")
+        XCTAssertEqual(state.face.subtitle, "✓ 7 · Took 1:24")
     }
 
     func testWaitingForOwnerDisablesOnlyTheInputBasedWakeFallback() {
@@ -366,19 +366,71 @@ final class LiveActivityTests: XCTestCase {
             activity.record(step: "Tap “private screen value”", ok: true)
             let snapshot = try XCTUnwrap(activity.content()).state
             XCTAssertEqual(snapshot.face.compact, .operations(completed: number, action: ActivityWords.local("Tap")))
-            XCTAssertEqual(snapshot.face.subtitle, "✓ \(number) · \(ActivityWords.local("Tap"))")
+            XCTAssertEqual(snapshot.face.content, "✓ \(number) · \(ActivityWords.local("Tap"))")
             XCTAssertEqual(snapshot.plan?.current, 1)
         }
         activity.update { $0.headline = "Look at the screen" }
-        XCTAssertEqual(activity.state.face.compact, .operations(completed: 3, action: ActivityWords.local("Tap")))
+        XCTAssertEqual(activity.state.face.content, "✓ 3 · \(ActivityWords.local("Look at the screen"))")
         activity.record(step: "Look at the screen", ok: false)
         XCTAssertEqual(activity.state.face.compact, .operations(completed: 3, action: ActivityWords.local("Failed")))
         activity.update { $0.plan?.current = 2 }
-        XCTAssertEqual(activity.state.face.content, "Check it")
+        XCTAssertEqual(activity.state.face.content, "✓ 3 · \(ActivityWords.local("Failed"))")
+        XCTAssertEqual(activity.state.face.subtitle, ActivityWords.local("Look at the screen"))
         activity.finishNow(alert: false)
         activity.update { $0.phase = .working; $0.headline = "Thinking" }
         XCTAssertEqual(activity.state.stepCount, 0)
         XCTAssertNil(activity.state.previous)
+    }
+
+    func testBatchInputsAndCompletedCallsReachTheSameSystemActivity() async throws {
+        let controller = ActivityController()
+        controller.setChatOwnsCompletion(true)
+        controller.update {
+            $0.phase = .working
+            $0.headline = "Tap “private field”, then type “private value”"
+            $0.plan = .init(steps: ["First plan step", "Second plan step"], current: 1)
+        }
+        let name = UUID().uuidString
+        controller.start(deviceName: name)
+        defer { controller.end(dismissalPolicy: .immediate) }
+        let system = try XCTUnwrap(Activity<PokiActivityAttributes>.activities.first { $0.attributes.deviceName == name })
+        func delivered(_ matches: (PokiState) -> Bool) async throws -> PokiState {
+            let until = ContinuousClock.now + .seconds(5)
+            repeat {
+                let state = system.content.state
+                if matches(state) { return state }
+                try await Task.sleep(for: .milliseconds(25))
+            } while ContinuousClock.now < until
+            XCTFail("Activity \(system.id) did not receive the expected state; last: \(system.content.state.phase)")
+            return system.content.state
+        }
+
+        controller.reportBatchInput(action: 1, total: 3, nestedStep: 1)
+        let initial = try await delivered { $0.batchInput?.nestedStep == 1 }
+        XCTAssertTrue(initial.face.content.hasPrefix("1/3 ↳1"))
+        // Many acknowledgements of this same outer action; the latest is delivered before toolFinished.
+        for index in 2...30 { controller.reportBatchInput(action: 1, total: 3, nestedStep: index) }
+        let advanced = try await delivered { $0.batchInput?.nestedStep == 30 }
+        XCTAssertTrue(advanced.face.content.hasPrefix("1/3 ↳30"))
+        XCTAssertEqual(advanced.stepCount, 0)
+        XCTAssertEqual(advanced.plan?.current, 1)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(advanced), as: UTF8.self).contains("private"))
+
+        controller.record(step: "Tap “private field”, then type “private value”", ok: true)
+        controller.update { $0.headline = "Swipe up" }
+        let next = try await delivered { $0.stepCount == 1 && $0.headline == "Swipe up" }
+        XCTAssertNil(next.batchInput)
+        XCTAssertEqual(next.face.content, "✓ 1 · \(ActivityWords.local("Swipe up"))")
+
+        controller.reportBatchInput(action: 1, total: 2, nestedStep: nil)
+        controller.update {
+            $0.phase = .approval
+            $0.approval = .init(id: "hold", app: "Notes", summary: "Tap", reason: "deleting", expires: .now.addingTimeInterval(60))
+        }
+        controller.reportBatchInput(action: 2, total: 2, nestedStep: nil)
+        let held = try await delivered { $0.approval?.id == "hold" }
+        XCTAssertNil(held.batchInput)
+        XCTAssertEqual(held.face.bottom, .approval(id: "hold"))
     }
 
     func testRawInputDoesNotReachAnActivitySnapshotOrDisplaceApproval() throws {
@@ -505,23 +557,20 @@ final class LiveActivityTests: XCTestCase {
         }
     }
 
-    /// ESP-467: the island and the Lock Screen say what the task is doing, never the single tap under
-    /// it. With the chat's plan, the step under way in the plan's words; without a plan, a line of
-    /// Poki's own. The compact island never shows a tap either.
-    func testTheIslandSaysThePlansStepNotTheTap() {
+    /// A goal can stay on the same plan step for many inputs. It never masks the action category.
+    func testPlanDoesNotMaskTheActualAction() {
         var state = PokiState(phase: .working, headline: "Tap “Send”", thumbnailVersion: 0)
         state.stepCount = 3
         state.plan = .init(steps: ["Open the chat with Mom", "Send “On my way”"], current: 2, title: "Text Mom", to: "Mom")
         var face = state.face
-        XCTAssertEqual(face.content, "Send “On my way”")
-        XCTAssertFalse(face.compact.says("Tap"))
+        XCTAssertEqual(face.content, "✓ 3 · \(ActivityWords.local("Tap"))")
+        XCTAssertEqual(face.subtitle, "Send “On my way”")
 
-        // An outside agent's run has no plan: no tap on any presentation.
         state.plan = nil
         state.caller = "Claude Code"
         face = state.face
-        XCTAssertEqual(face.content, StatusWord.running.text)
-        XCTAssertFalse(face.compact.says("Tap"))
+        XCTAssertEqual(face.content, "✓ 3 · \(ActivityWords.local("Tap"))")
+        XCTAssertNil(face.subtitle)
     }
 
     /// The compact island's right side names where the run is without words: the icon of the app it
