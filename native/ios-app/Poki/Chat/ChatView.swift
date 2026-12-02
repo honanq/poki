@@ -393,10 +393,14 @@ extension View {
         if #available(iOS 26.0, *) {
             safeAreaBar(edge: .bottom, spacing: 0) { bar().glassGroup(spacing: 8) }
                 .scrollEdgeEffectStyle(softEdge ? .soft : .automatic, for: .bottom)
-                .overlayPreferenceValue(MentionFloatKey.self) { MentionFloatLayer(float: $0) }
+                .overlayPreferenceValue(MentionFloatKey.self) { float in
+                    if let float { MentionFloatLayer(float: float) }
+                }
         } else {
             safeAreaInset(edge: .bottom, spacing: 0) { bar() }
-                .overlayPreferenceValue(MentionFloatKey.self) { MentionFloatLayer(float: $0) }
+                .overlayPreferenceValue(MentionFloatKey.self) { float in
+                    if let float { MentionFloatLayer(float: float) }
+                }
         }
     }
 
@@ -2321,28 +2325,23 @@ struct MentionFloatKey: PreferenceKey {
 
 /// Draws the mention list over the page, just above the message field, so opening it moves nothing.
 struct MentionFloatLayer: View {
-    let float: MentionFloat?
+    let float: MentionFloat
 
     var body: some View {
         GeometryReader { proxy in
             let frame = proxy.frame(in: .global)
             ZStack(alignment: .bottomLeading) {
-                if let float {
-                    float.view
-                        .fixedSize()
-                        .padding(.leading, max(0, float.origin.x - frame.minX))
-                        .padding(.bottom, max(0, frame.maxY - float.origin.y))
-                        .transition(float.reduceMotion ? .opacity : .asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.9, anchor: .bottomLeading)).combined(with: .offset(y: 10)),
-                            removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .bottomLeading))))
-                }
+                float.view
+                    .fixedSize()
+                    .padding(.leading, max(0, float.origin.x - frame.minX))
+                    .padding(.bottom, max(0, frame.maxY - float.origin.y))
+                    .transition(float.reduceMotion ? .opacity : .asymmetric(
+                        insertion: .opacity.combined(with: .scale(scale: 0.9, anchor: .bottomLeading)).combined(with: .offset(y: 10)),
+                        removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .bottomLeading))))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-            .allowsHitTesting(float != nil)
-            .animation(float?.reduceMotion == true ? .easeOut(duration: 0.15) : .spring(duration: 0.34, bounce: 0.2), value: float == nil)
-            .animation(.snappy(duration: 0.2), value: float?.ids)
+            .animation(.snappy(duration: 0.2), value: float.ids)
         }
         .ignoresSafeArea()
-        .allowsHitTesting(float != nil)
     }
 }

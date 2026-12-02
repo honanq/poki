@@ -195,7 +195,11 @@ struct PokiFlight: View {
                         .accessibilityIdentifier("chat.header.avatar")
                     }
                 }
-                .position(x: place.midX, y: place.midY)
+                .frame(width: side, height: side)
+                // Place with offset instead of `.position` so PokiFlight's own layout frame stays
+                // compact (side x side) and never expands into a full-screen overlay that can eat
+                // touches over the home suggestion rows on iOS 17.
+                .offset(x: place.midX - side / 2, y: place.midY - side / 2)
                 // The greeting's own animations, so the two move as one. A place that moves for any other
                 // reason (the keyboard) moves in that change's animation, as the greeting does.
                 .animation(reduceMotion ? nil : HomeMotion.lift, value: writing)
@@ -645,8 +649,9 @@ struct HomePage<Footer: View>: View {
     /// once. The two ends fade out over 32 points, glass included. The first row starts a little way
     /// along, so the two rows do not line up.
     private func row(_ ideas: [HomeShortcut], at index: Int, speed: Double, start: CGFloat) -> some View {
-        Marquee(speed: speed, spacing: 8, start: start, edgeFade: 32, running: !reduceMotion && !DeviceStrain.shared.resting && !writing && !PerfSwitch.on(.pillsStill),
-                active: home && scenePhase == .active && !covered, loops: !voiceOver, stopped: busy) {
+        let signature = ideas.map { "\($0.id)|\($0.app)|\($0.appName)|\($0.text)" }.joined(separator: ";") + "|\(busy)|\(typeSize)"
+        return Marquee(speed: speed, spacing: 8, start: start, edgeFade: 32, running: !reduceMotion && !DeviceStrain.shared.resting && !writing && !PerfSwitch.on(.pillsStill),
+                active: home && scenePhase == .active && !covered, loops: !voiceOver, stopped: busy, signature: signature) {
             ForEach(ideas) { idea in shortcut(idea, row: index) }
         }
     }

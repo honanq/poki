@@ -20,7 +20,7 @@
 import SwiftUI
 import UIKit
 
-struct Marquee<Content: View>: UIViewRepresentable {
+struct Marquee<Content: View>: View {
     @Environment(\.pokiGlassDeferred) private var glassDeferred
     /// Points a second: positive moves the row to the left, negative to the right.
     var speed: Double
@@ -38,7 +38,310 @@ struct Marquee<Content: View>: UIViewRepresentable {
     var loops = true
     /// Stands still at once, as under a finger, while something lifted from it is open (a pill's menu).
     var stopped = false
+    /// Optional content key so unrelated SwiftUI updates do not recreate the hosted strip mid-scroll.
+    var signature: String? = nil
     @ViewBuilder var content: Content
+
+    var body: some View {
+        if #available(iOS 18, *) {
+            ModernMarqueeRepresentable(
+                speed: speed, spacing: spacing, start: start, edgeFade: edgeFade,
+                running: running, active: active, loops: loops, stopped: stopped,
+                signature: signature, glassDeferred: glassDeferred, content: content
+            )
+        } else {
+            LegacySwiftUIMarquee(
+                speed: speed, spacing: spacing, start: start, edgeFade: edgeFade,
+                running: running, active: active, loops: loops, stopped: stopped,
+                content: content
+            )
+        }
+    }
+}
+
+/// Pure SwiftUI infinite marquee for iOS 17: avoids UIKit UIViewRepresentable + UIHostingController
+/// sizing/gesture stalls on iOS 17 by measuring one strip via GeometryReader, repeating enough copies,
+/// driving sub-pixel auto-scroll with an `@Observable` CADisplayLink driver (no state mutation inside
+/// view body), and handling finger drag + momentum directly with high-priority DragGesture.
+@MainActor
+@Observable
+final class LegacyMarqueeDriver {
+    var offset: Double = 0
+    var isDragging = false
+
+    @ObservationIgnored var period: Double = 0
+    @ObservationIgnored var speed: Double = 0
+    @ObservationIgnored var running = true { didSet { updateLink() } }
+    @ObservationIgnored var active = true { didSet { updateLink() } }
+    @ObservationIgnored var loops = true { didSet { updateLink() } }
+    @ObservationIgnored var stopped = false
+
+    @ObservationIgnored private var link: CADisplayLink?
+    @ObservationIgnored private var lastTimestamp: CFTimeInterval = 0
+    @ObservationIgnored private var velocity: Double = 0
+    @ObservationIgnored private var momentum: Double = 0
+    @ObservationIgnored private var dragBaseOffset: Double?
+    @ObservationIgnored private var resumeAt: CFTimeInterval = 0
+    @ObservationIgnored private var initializedStart = false
+    @ObservationIgnored private var attached = false
+
+    private final class DisplayTarget: NSObject {
+        weak var driver: LegacyMarqueeDriver?
+        init(_ driver: LegacyMarqueeDriver) { self.driver = driver }
+        @objc func tick(_ link: CADisplayLink) {
+            MainActor.assumeIsolated { driver?.tick(link) }
+        }
+    }
+
+    func attach() {
+        attached = true
+        guard link == nil else { updateLink(); return }
+        let displayLink = CADisplayLink(target: DisplayTarget(self), selector: #selector(DisplayTarget.tick(_:)))
+        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        displayLink.add(to: .main, forMode: .common)
+        link = displayLink
+        updateLink()
+    }
+
+    func detach() {
+        attached = false
+        link?.invalidate()
+        link = nil
+        lastTimestamp = 0
+    }
+
+    func setPeriod(_ newPeriod: Double, initialStart: Double) {
+        guard newPeriod > 0 else { return }
+        period = newPeriod
+        if !initializedStart {
+            initializedStart = true
+            offset = wrapped(initialStart)
+        } else {
+            offset = wrapped(offset)
+        }
+        updateLink()
+    }
+
+    func dragChanged(translationWidth: CGFloat, translationHeight: CGFloat) {
+        if dragBaseOffset == nil {
+            guard abs(translationWidth) >= abs(translationHeight) * 0.7 else { return }
+            dragBaseOffset = offset
+            isDragging = true
+            velocity = 0
+            momentum = 0
+            updateLink()
+        }
+        guard let base = dragBaseOffset else { return }
+        offset = wrapped(base - Double(translationWidth))
+    }
+
+    func dragEnded(translationWidth: CGFloat, predictedEndWidth: CGFloat) {
+        guard dragBaseOffset != nil else { return }
+        dragBaseOffset = nil
+        isDragging = false
+        let extra = Double(predictedEndWidth - translationWidth)
+        momentum = max(-1400, min(1400, -extra * 3.5))
+        resumeAt = CACurrentMediaTime() + MarqueeScrollView.rest
+        updateLink()
+    }
+
+    func wrapped(_ value: Double) -> Double {
+        guard period > 0 else { return value }
+        var x = value.truncatingRemainder(dividingBy: period)
+        if x < 0 { x += period }
+        return x
+    }
+
+    private func updateLink() {
+        guard let link else { return }
+        let needed = attached && active && loops && (running || abs(velocity) > 0.05 || abs(momentum) > 4 || isDragging)
+        if link.isPaused != !needed {
+            link.isPaused = !needed
+            lastTimestamp = 0
+        }
+    }
+
+    private func tick(_ link: CADisplayLink) {
+        let now = link.targetTimestamp
+        let dt = lastTimestamp > 0 ? min(max(0, now - lastTimestamp), 0.1) : 0
+        lastTimestamp = now
+        guard loops, period > 0, dt > 0 else { return }
+        step(dt: dt, now: now)
+    }
+
+    func step(dt: Double, now: CFTimeInterval) {
+        guard loops, period > 0, dt > 0 else { return }
+        if isDragging || stopped {
+            velocity = 0
+            momentum = 0
+            return
+        }
+        if abs(momentum) > 4 {
+            offset = wrapped(offset + momentum * dt)
+            momentum *= exp(-dt * 4.5)
+            if abs(momentum) <= 4 {
+                momentum = 0
+                if !running { updateLink() }
+            }
+            return
+        }
+        let target = (running && now >= resumeAt) ? speed : 0
+        velocity += (target - velocity) * dt * 3
+        if target == 0, abs(velocity) <= 0.05 {
+            velocity = 0
+            if !running { updateLink() }
+            return
+        }
+        offset = wrapped(offset + velocity * dt)
+    }
+
+    isolated deinit {
+        link?.invalidate()
+    }
+}
+
+private struct LegacySwiftUIMarquee<Content: View>: View {
+    var speed: Double
+    var spacing: CGFloat
+    var start: CGFloat
+    var edgeFade: CGFloat
+    var running: Bool
+    var active: Bool
+    var loops: Bool
+    var stopped: Bool
+    var content: Content
+
+    @State private var driver = LegacyMarqueeDriver()
+    @State private var containerWidth: CGFloat = 0
+    @State private var singleWidth: CGFloat = 0
+    @State private var stripHeight: CGFloat = 48
+
+    private var period: Double {
+        singleWidth > 0 ? Double(singleWidth + spacing) : 0
+    }
+
+    private var copyCount: Int {
+        guard loops, period > 0 else { return 1 }
+        let visible = max(Double(containerWidth), 390)
+        return max(4, Int(((visible + Double(spacing)) / period).rounded(.up)) + 3)
+    }
+
+    var body: some View {
+        if !loops {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: spacing) { content }
+                    .padding(.horizontal, 20)
+            }
+            .frame(height: max(48, stripHeight))
+        } else {
+            let displayed = driver.wrapped(driver.offset)
+            ZStack(alignment: .leading) {
+                // Hidden single-copy probe measures the true natural width & height of one cycle.
+                HStack(spacing: spacing) { content }
+                    .fixedSize()
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { recordSize(geo.size) }
+                                .onChange(of: geo.size) { _, newSize in recordSize(newSize) }
+                        }
+                    )
+                    .hidden()
+                    .allowsHitTesting(false)
+
+                // Visible repeated strip shifted by (-period - displayed) so copy 0 sits to the
+                // left and copies 1..N fill and extend past the right edge seamlessly.
+                HStack(spacing: spacing) {
+                    ForEach(0..<copyCount, id: \.self) { _ in
+                        HStack(spacing: spacing) { content }
+                    }
+                }
+                .fixedSize()
+                .offset(x: period > 0 ? -CGFloat(period + displayed) : -start)
+            }
+            .frame(maxWidth: .infinity, minHeight: max(48, stripHeight), alignment: .leading)
+            .contentShape(Rectangle())
+            .clipped()
+            .mask(edgeMask)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 8, coordinateSpace: .local)
+                    .onChanged { value in
+                        driver.dragChanged(translationWidth: value.translation.width, translationHeight: value.translation.height)
+                    }
+                    .onEnded { value in
+                        driver.dragEnded(translationWidth: value.translation.width, predictedEndWidth: value.predictedEndTranslation.width)
+                    }
+            )
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { containerWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, w in containerWidth = w }
+                }
+            )
+            .frame(height: max(48, stripHeight))
+            .onAppear {
+                syncDriver()
+                driver.attach()
+            }
+            .onDisappear { driver.detach() }
+            .onChange(of: speed) { _, _ in syncDriver() }
+            .onChange(of: running) { _, _ in syncDriver() }
+            .onChange(of: active) { _, _ in syncDriver() }
+            .onChange(of: loops) { _, _ in syncDriver() }
+            .onChange(of: stopped) { _, _ in syncDriver() }
+        }
+    }
+
+    @ViewBuilder private var edgeMask: some View {
+        if edgeFade > 0, containerWidth > 2 * edgeFade {
+            let stop = Double(edgeFade / containerWidth)
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black, location: stop),
+                    .init(color: .black, location: 1 - stop),
+                    .init(color: .clear, location: 1)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        } else {
+            Color.black
+        }
+    }
+
+    private func syncDriver() {
+        driver.speed = speed
+        driver.running = running
+        driver.active = active
+        driver.loops = loops
+        driver.stopped = stopped
+    }
+
+    private func recordSize(_ size: CGSize) {
+        if size.width > 0, abs(size.width - singleWidth) > 0.5 {
+            singleWidth = size.width
+            driver.setPeriod(Double(size.width + spacing), initialStart: Double(start))
+        }
+        if size.height > 0, abs(size.height - stripHeight) > 0.5 {
+            stripHeight = size.height
+        }
+    }
+}
+
+private struct ModernMarqueeRepresentable<Content: View>: UIViewRepresentable {
+    var speed: Double
+    var spacing: CGFloat
+    var start: CGFloat
+    var edgeFade: CGFloat
+    var running: Bool
+    var active: Bool
+    var loops: Bool
+    var stopped: Bool
+    var signature: String?
+    var glassDeferred: Bool
+    var content: Content
 
     func makeUIView(context: Context) -> MarqueeScrollView {
         let view = MarqueeScrollView()
@@ -51,7 +354,10 @@ struct Marquee<Content: View>: UIViewRepresentable {
 
     private func apply(to view: MarqueeScrollView) {
         let content = content, spacing = spacing, loops = loops, glassDeferred = glassDeferred
-        view.configure(spacing: spacing, loops: loops) { copies in
+        let deferMotion: Bool
+        if #available(iOS 26.0, *) { deferMotion = glassDeferred } else { deferMotion = false }
+        let effectiveSignature = signature.map { "\($0)|\(deferMotion)|\(loops)|\(spacing)" }
+        view.configure(spacing: spacing, loops: loops, signature: effectiveSignature) { copies in
             AnyView(HStack(spacing: spacing) {
                 ForEach(0..<copies, id: \.self) { _ in
                     HStack(spacing: spacing) { content }.glassGroupIf(PillLook.live, spacing: spacing)
@@ -63,9 +369,6 @@ struct Marquee<Content: View>: UIViewRepresentable {
         }
         view.speed = speed
         view.edgeFade = edgeFade
-        // On iOS 17–25 Liquid Glass is absent, so never stall auto-scroll waiting for glass deferral.
-        let deferMotion: Bool
-        if #available(iOS 26.0, *) { deferMotion = glassDeferred } else { deferMotion = false }
         view.running = running && !deferMotion
         view.active = active
         view.stopped = stopped
@@ -101,6 +404,7 @@ final class MarqueeScrollView: UIScrollView {
     /// How long after the finger has lifted and the row has come to rest it goes on by itself again.
     static let rest: CFTimeInterval = 2
 
+    private let strip = UIView()
     private let host = UIHostingController(rootView: AnyView(EmptyView()))
     private var make: ((Int) -> AnyView)?
     private var spacing: CGFloat = 8
@@ -112,11 +416,13 @@ final class MarqueeScrollView: UIScrollView {
     private var placed = false
     private var laidWidth: CGFloat = 0
     private var geometryUpdatePending = false
+    /// Avoids clobbering the host view tree on unrelated SwiftUI updates while a drag or glide runs.
+    private var contentSignature: String?
 
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
     private var velocity: Double = 0
-    /// How far the row has gone by itself, kept within one period: the content's transform.
+    /// How far the row has gone by itself, kept within one period: the strip container's transform.
     private var drift: Double = 0
     private var held = false
     private var resumeAt: CFTimeInterval = 0
@@ -135,9 +441,13 @@ final class MarqueeScrollView: UIScrollView {
         clipsToBounds = false
         contentInsetAdjustmentBehavior = .never
         backgroundColor = .clear
+        strip.backgroundColor = .clear
+        strip.clipsToBounds = false
         host.view.backgroundColor = .clear
         host.safeAreaRegions = []
-        addSubview(host.view)
+        strip.addSubview(host.view)
+        addSubview(strip)
+        panGestureRecognizer.cancelsTouchesInView = true
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: MarqueeScrollView, _: UITraitCollection) in
             view.stale = true
             view.setNeedsLayout()
@@ -146,18 +456,33 @@ final class MarqueeScrollView: UIScrollView {
 
     override func touchesShouldCancel(in view: UIView) -> Bool { true }
 
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer {
+            let v = panGestureRecognizer.velocity(in: self)
+            // Claim horizontal drags decisively even if the finger started on a pill button.
+            if abs(v.x) >= abs(v.y) { return true }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func configure(spacing: CGFloat, loops: Bool, make: @escaping (Int) -> AnyView) {
-        if loops != self.loops {
+    func configure(spacing: CGFloat, loops: Bool, signature: String? = nil, make: @escaping (Int) -> AnyView) {
+        let loopsChanged = loops != self.loops
+        if loopsChanged {
             placed = false
             drift = 0
-            host.view.transform = .identity
+            strip.transform = .identity
         }
         self.spacing = spacing
         self.loops = loops
         self.make = make
+        if let signature, !loopsChanged, signature == contentSignature, period > 0 {
+            wake()
+            return
+        }
+        contentSignature = signature
         host.rootView = make(loops ? copies : 1)
         stale = true
         setNeedsLayout()
@@ -169,10 +494,9 @@ final class MarqueeScrollView: UIScrollView {
     private func measure() {
         stale = false
         laidWidth = bounds.width
-        // Measure with an unbounded width proposal so the hosted SwiftUI HStack reports its full
-        // multi-copy strip width on iOS 17 as well as iOS 26 (UIKit finite width can clamp the width
-        // to the viewport and break scrolling and loop period).
-        let open = CGSize(width: CGFloat.greatestFiniteMagnitude, height: max(bounds.height, stripHeight))
+        // Measure with an unbounded proposal (both dimensions) so UIHostingController reports the
+        // full multi-copy strip width on iOS 17 as well as iOS 26.
+        let open = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         let fitted = host.sizeThatFits(in: open)
         let natural = host.view.intrinsicContentSize
         let width = fitted.width.isFinite && fitted.width > 0 ? fitted.width : (natural.width.isFinite && natural.width > 0 ? natural.width : 0)
@@ -199,8 +523,11 @@ final class MarqueeScrollView: UIScrollView {
         } else {
             period = 0
         }
-        host.view.bounds = CGRect(origin: .zero, size: size)
-        host.view.center = CGPoint(x: size.width / 2, y: size.height / 2)
+        strip.bounds = CGRect(origin: .zero, size: size)
+        strip.center = CGPoint(x: size.width / 2, y: size.height / 2)
+        host.view.frame = CGRect(origin: .zero, size: size)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
         contentSize = CGSize(width: size.width, height: size.height)
         if abs(size.height - stripHeight) > 0.5, size.height > 0 {
             stripHeight = size.height
@@ -283,7 +610,13 @@ final class MarqueeScrollView: UIScrollView {
         let now = link.targetTimestamp
         let delta = last > 0 ? min(max(0, now - last), 0.1) : 0
         last = now
-        guard loops, period > 0 else { return }
+        guard loops, period > 0 else {
+            if stale, !geometryUpdatePending, bounds.width > 0 {
+                geometryUpdatePending = true
+                DispatchQueue.main.async { [weak self] in self?.updateScrollGeometry() }
+            }
+            return
+        }
         if isTracking || isDragging || isDecelerating || stopped {
             // A finger is on the row, the row still glides from its flick, or a pill's menu is open:
             // it stops going by itself at once and is the scroll view's to move.
@@ -303,7 +636,7 @@ final class MarqueeScrollView: UIScrollView {
             velocity = 0
             let scale = max(traitCollection.displayScale, 1)
             drift = (drift * scale).rounded() / scale
-            host.view.transform = CGAffineTransform(translationX: -drift, y: 0)
+            applyDrift()
             MarqueeLog.note(self, now, "rest")
             // Keep the display link ticking while waiting out the post-drag rest delay; otherwise
             // `running == true` still keeps it running, and only pause when auto-scroll is off.
@@ -312,8 +645,12 @@ final class MarqueeScrollView: UIScrollView {
         }
         drift = (drift + velocity * delta).truncatingRemainder(dividingBy: period)
         if drift < 0 { drift += period }
-        host.view.transform = CGAffineTransform(translationX: -drift, y: 0)
+        applyDrift()
         MarqueeLog.note(self, now, "auto")
+    }
+
+    private func applyDrift() {
+        strip.transform = CGAffineTransform(translationX: -drift, y: 0)
     }
 
     /// Where the row is, as the scroll view's position plus what it went by itself.

@@ -79,6 +79,37 @@ final class MarqueeLayoutTests: XCTestCase {
         XCTAssertGreaterThan(row.contentSize.height, 0)
     }
 
+    func testLegacyDriverAutoScrollsHandlesDragAndWrapsBothDirections() {
+        let driver = LegacyMarqueeDriver()
+        driver.speed = 20
+        driver.running = true
+        driver.active = true
+        driver.loops = true
+        driver.setPeriod(500, initialStart: 64)
+        XCTAssertEqual(driver.offset, 64, accuracy: 0.01)
+
+        // Advance 1 second in 60Hz ticks: should move right-to-left seamlessly.
+        var now: CFTimeInterval = 100
+        for _ in 0..<60 {
+            now += 1.0 / 60.0
+            driver.step(dt: 1.0 / 60.0, now: now)
+        }
+        XCTAssertGreaterThan(driver.offset, 68, "Auto-scroll must advance offset smoothly")
+
+        // User drags right by 100 pt (translationWidth = +100 -> offset decreases and wraps cleanly).
+        let beforeDrag = driver.offset
+        driver.dragChanged(translationWidth: 100, translationHeight: 4)
+        XCTAssertTrue(driver.isDragging)
+        XCTAssertEqual(driver.offset, driver.wrapped(beforeDrag - 100), accuracy: 0.01)
+
+        // Release with leftward flick -> momentum glides then settles and auto-scroll resumes.
+        driver.dragEnded(translationWidth: 100, predictedEndWidth: 20)
+        XCTAssertFalse(driver.isDragging)
+        let afterRelease = driver.offset
+        driver.step(dt: 0.05, now: now + 0.05)
+        XCTAssertNotEqual(driver.offset, afterRelease, "Flick momentum must keep gliding after release")
+    }
+
     private func makeRow(loops: Bool) -> MarqueeScrollView {
         let row = MarqueeScrollView(frame: CGRect(x: 0, y: 0, width: 375, height: 48))
         row.configure(spacing: 8, loops: loops) { copies in
