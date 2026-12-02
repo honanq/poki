@@ -200,7 +200,7 @@ final class LegacyMarqueeDriver {
     }
 }
 
-private struct LegacySwiftUIMarquee<Content: View>: View {
+struct LegacySwiftUIMarquee<Content: View>: View {
     var speed: Double
     var spacing: CGFloat
     var start: CGFloat
@@ -235,61 +235,68 @@ private struct LegacySwiftUIMarquee<Content: View>: View {
             .frame(height: max(48, stripHeight))
         } else {
             let displayed = driver.wrapped(driver.offset)
-            ZStack(alignment: .leading) {
-                // Hidden single-copy probe measures the true natural width & height of one cycle.
-                HStack(spacing: spacing) { content }
-                    .fixedSize()
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear
-                                .onAppear { recordSize(geo.size) }
-                                .onChange(of: geo.size) { _, newSize in recordSize(newSize) }
-                        }
-                    )
-                    .hidden()
-                    .allowsHitTesting(false)
-
-                // Visible repeated strip shifted by (-period - displayed) so copy 0 sits to the
-                // left and copies 1..N fill and extend past the right edge seamlessly.
-                HStack(spacing: spacing) {
-                    ForEach(0..<copyCount, id: \.self) { _ in
+            // Keep the marquee's own layout width strictly bounded to its parent container width
+            // (`Color.clear` fills only the proposed viewport width), and draw the wider repeated
+            // strip inside an `.overlay(alignment: .leading)` so `.fixedSize()` can NEVER expand
+            // the enclosing HomePage / ChatView ZStack width to thousands of points.
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: max(48, stripHeight))
+                .overlay(alignment: .leading) {
+                    ZStack(alignment: .leading) {
+                        // Hidden single-copy probe measures the true natural width & height of one cycle.
                         HStack(spacing: spacing) { content }
+                            .fixedSize()
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear
+                                        .onAppear { recordSize(geo.size) }
+                                        .onChange(of: geo.size) { _, newSize in recordSize(newSize) }
+                                }
+                            )
+                            .hidden()
+                            .allowsHitTesting(false)
+
+                        // Visible repeated strip shifted by (-period - displayed) so copy 0 sits to the
+                        // left and copies 1..N fill and extend past the right edge seamlessly.
+                        HStack(spacing: spacing) {
+                            ForEach(0..<copyCount, id: \.self) { _ in
+                                HStack(spacing: spacing) { content }
+                            }
+                        }
+                        .fixedSize()
+                        .offset(x: period > 0 ? -CGFloat(period + displayed) : -start)
                     }
                 }
-                .fixedSize()
-                .offset(x: period > 0 ? -CGFloat(period + displayed) : -start)
-            }
-            .frame(maxWidth: .infinity, minHeight: max(48, stripHeight), alignment: .leading)
-            .contentShape(Rectangle())
-            .clipped()
-            .mask(edgeMask)
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 8, coordinateSpace: .local)
-                    .onChanged { value in
-                        driver.dragChanged(translationWidth: value.translation.width, translationHeight: value.translation.height)
+                .contentShape(Rectangle())
+                .clipped()
+                .mask(edgeMask)
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 8, coordinateSpace: .local)
+                        .onChanged { value in
+                            driver.dragChanged(translationWidth: value.translation.width, translationHeight: value.translation.height)
+                        }
+                        .onEnded { value in
+                            driver.dragEnded(translationWidth: value.translation.width, predictedEndWidth: value.predictedEndTranslation.width)
+                        }
+                )
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { containerWidth = geo.size.width }
+                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
                     }
-                    .onEnded { value in
-                        driver.dragEnded(translationWidth: value.translation.width, predictedEndWidth: value.predictedEndTranslation.width)
-                    }
-            )
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear { containerWidth = geo.size.width }
-                        .onChange(of: geo.size.width) { _, w in containerWidth = w }
+                )
+                .onAppear {
+                    syncDriver()
+                    driver.attach()
                 }
-            )
-            .frame(height: max(48, stripHeight))
-            .onAppear {
-                syncDriver()
-                driver.attach()
-            }
-            .onDisappear { driver.detach() }
-            .onChange(of: speed) { _, _ in syncDriver() }
-            .onChange(of: running) { _, _ in syncDriver() }
-            .onChange(of: active) { _, _ in syncDriver() }
-            .onChange(of: loops) { _, _ in syncDriver() }
-            .onChange(of: stopped) { _, _ in syncDriver() }
+                .onDisappear { driver.detach() }
+                .onChange(of: speed) { _, _ in syncDriver() }
+                .onChange(of: running) { _, _ in syncDriver() }
+                .onChange(of: active) { _, _ in syncDriver() }
+                .onChange(of: loops) { _, _ in syncDriver() }
+                .onChange(of: stopped) { _, _ in syncDriver() }
         }
     }
 
