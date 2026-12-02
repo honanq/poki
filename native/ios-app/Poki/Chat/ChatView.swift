@@ -259,6 +259,7 @@ struct ChatView: View {
                     TalkEdgeGlow(strength: talk.glow).transition(.opacity)
                 }
             }
+            .allowsHitTesting(false)
             .animation(TalkMotion.glow, value: voice.talkState)
         }
         // The bear says hi as a talk begins.
@@ -2326,7 +2327,6 @@ struct MentionFloatLayer: View {
         GeometryReader { proxy in
             let frame = proxy.frame(in: .global)
             ZStack(alignment: .bottomLeading) {
-                Color.clear.allowsHitTesting(false)
                 if let float {
                     float.view
                         .fixedSize()
@@ -2338,9 +2338,11 @@ struct MentionFloatLayer: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .allowsHitTesting(float != nil)
             .animation(float?.reduceMotion == true ? .easeOut(duration: 0.15) : .spring(duration: 0.34, bounce: 0.2), value: float == nil)
             .animation(.snappy(duration: 0.2), value: float?.ids)
         }
         .ignoresSafeArea()
+        .allowsHitTesting(float != nil)
     }
 }

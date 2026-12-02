@@ -85,6 +85,19 @@ final class ActivityController {
     private var held: (phase: PokiState.Phase, step: Int)?
     private static let runPhases: Set<PokiState.Phase> = [.working, .approval, .deciding, .handoff, .question]
     private var justRecorded = false
+    /// Called whenever the Live Activity / Dynamic Island enters or leaves an active operating phase.
+    var onOperationActiveChanged: (@MainActor (Bool) -> Void)?
+    private var lastReportedOperationActive = false
+
+    /// True while the Dynamic Island shows an ongoing screen operation.
+    var isOperating: Bool { Self.runPhases.contains(state.phase) }
+
+    private func reportOperationActive() {
+        let active = isOperating
+        guard active != lastReportedOperationActive else { return }
+        lastReportedOperationActive = active
+        onOperationActiveChanged?(active)
+    }
 
     var enabled: Bool { ActivityAuthorizationInfo().areActivitiesEnabled }
 
@@ -216,6 +229,8 @@ final class ActivityController {
         let policy = dismissalPolicy ?? (final == nil ? .immediate : .after(.now.addingTimeInterval(15 * 60)))
         state.guide = nil; state.pin = nil; state.since = nil; state.event = nil; state.previous = nil; state.question = nil
         state.stepCount = 0; state.failedCount = 0; state.failedSteps = nil; state.endedAt = nil; state.decision = nil; state.plan = nil
+        if Self.runPhases.contains(state.phase) { state.phase = .idle }
+        reportOperationActive()
         let previous = tail
         tail = Task { await previous?.value; await activity.end(final, dismissalPolicy: policy) }
         return tail
@@ -259,6 +274,7 @@ final class ActivityController {
         }
         attention = nil
         if state.handoff == nil, state.question == nil, state.phase != .problem, old.handoff != nil || old.question != nil || old.phase == .problem { AttentionNotice.clear() }
+        reportOperationActive()
         send(alert: alert, critical: Self.isCritical(state, after: old))
     }
     /// The hand-off or problem this change pops up for (`update` posts a banner when no activity runs).
@@ -472,6 +488,7 @@ final class ActivityController {
     @discardableResult
     private func finish(alert: Bool) -> Bool {
         state.phase = .done
+        reportOperationActive()
         planFinished = true
         logRun("finished")
         runAnnounced = false

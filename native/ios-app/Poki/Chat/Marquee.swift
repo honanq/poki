@@ -63,7 +63,10 @@ struct Marquee<Content: View>: UIViewRepresentable {
         }
         view.speed = speed
         view.edgeFade = edgeFade
-        view.running = running && !glassDeferred
+        // On iOS 17–25 Liquid Glass is absent, so never stall auto-scroll waiting for glass deferral.
+        let deferMotion: Bool
+        if #available(iOS 26.0, *) { deferMotion = glassDeferred } else { deferMotion = false }
+        view.running = running && !deferMotion
         view.active = active
         view.stopped = stopped
     }
@@ -125,6 +128,8 @@ final class MarqueeScrollView: UIScrollView {
         alwaysBounceHorizontal = true
         alwaysBounceVertical = false
         isDirectionalLockEnabled = true
+        canCancelContentTouches = true
+        delaysContentTouches = false
         scrollsToTop = false
         // The pills' glass and its shadow reach past the row, as `scrollClipDisabled` allowed before.
         clipsToBounds = false
@@ -138,6 +143,8 @@ final class MarqueeScrollView: UIScrollView {
             view.setNeedsLayout()
         }
     }
+
+    override func touchesShouldCancel(in view: UIView) -> Bool { true }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -162,10 +169,15 @@ final class MarqueeScrollView: UIScrollView {
     private func measure() {
         stale = false
         laidWidth = bounds.width
-        // A fixed-size SwiftUI row reports its full ideal width from a finite viewport proposal.
-        // An effectively infinite proposal can produce unusable hosting geometry on iOS 17.
-        let proposal = CGSize(width: max(bounds.width, 1), height: max(bounds.height, stripHeight))
-        var size = host.sizeThatFits(in: proposal)
+        // Measure with an unbounded width proposal so the hosted SwiftUI HStack reports its full
+        // multi-copy strip width on iOS 17 as well as iOS 26 (UIKit finite width can clamp the width
+        // to the viewport and break scrolling and loop period).
+        let open = CGSize(width: CGFloat.greatestFiniteMagnitude, height: max(bounds.height, stripHeight))
+        let fitted = host.sizeThatFits(in: open)
+        let natural = host.view.intrinsicContentSize
+        let width = fitted.width.isFinite && fitted.width > 0 ? fitted.width : (natural.width.isFinite && natural.width > 0 ? natural.width : 0)
+        let height = fitted.height.isFinite && fitted.height > 0 ? fitted.height : (natural.height.isFinite && natural.height > 0 ? natural.height : stripHeight)
+        var size = CGSize(width: width, height: height)
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
             stale = true
             return
@@ -176,7 +188,7 @@ final class MarqueeScrollView: UIScrollView {
             if needed != copies, let make {
                 copies = needed
                 host.rootView = make(copies)
-                let resized = host.sizeThatFits(in: proposal)
+                let resized = host.sizeThatFits(in: open)
                 guard resized.width.isFinite, resized.height.isFinite, resized.width > 0, resized.height > 0 else {
                     stale = true
                     return
@@ -198,6 +210,7 @@ final class MarqueeScrollView: UIScrollView {
             placed = true
             bounds.origin.x = period + start
         }
+        wake()
     }
 
     override func layoutSubviews() {
@@ -259,9 +272,11 @@ final class MarqueeScrollView: UIScrollView {
     /// is still coming to rest.
     private func wake() {
         let needed = active && loops && (running || abs(velocity) > 0.05)
-        guard let link, link.isPaused == needed else { return }
-        link.isPaused = !needed
-        last = 0
+        guard let link else { return }
+        if link.isPaused != !needed {
+            link.isPaused = !needed
+            last = 0
+        }
     }
 
     @objc private func tick(_ link: CADisplayLink) {
@@ -290,7 +305,9 @@ final class MarqueeScrollView: UIScrollView {
             drift = (drift * scale).rounded() / scale
             host.view.transform = CGAffineTransform(translationX: -drift, y: 0)
             MarqueeLog.note(self, now, "rest")
-            wake()
+            // Keep the display link ticking while waiting out the post-drag rest delay; otherwise
+            // `running == true` still keeps it running, and only pause when auto-scroll is off.
+            if !running { wake() }
             return
         }
         drift = (drift + velocity * delta).truncatingRemainder(dividingBy: period)

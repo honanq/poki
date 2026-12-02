@@ -42,6 +42,8 @@ final class MarqueeLayoutTests: XCTestCase {
 
         XCTAssertTrue(row.isScrollEnabled)
         XCTAssertTrue(row.panGestureRecognizer.isEnabled)
+        XCTAssertTrue(row.canCancelContentTouches)
+        XCTAssertTrue(row.touchesShouldCancel(in: UIButton()))
         XCTAssertGreaterThan(row.contentSize.width, row.bounds.width)
         XCTAssertGreaterThan(row.contentSize.height, 0)
         XCTAssertNotNil(row.hitTest(CGPoint(x: row.bounds.midX, y: row.bounds.midY), with: nil))

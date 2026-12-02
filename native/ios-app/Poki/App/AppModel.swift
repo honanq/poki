@@ -84,7 +84,7 @@ final class AppModel {
     private(set) var lastShot: UIImage?
     /// The runner is stopped until the next agent request (idle, or the owner tapped Stop runner).
     private(set) var runnerPaused = false {
-        didSet { if runnerPaused { ScreenWakeLock.shared.setActive(false) } }
+        didSet { if runnerPaused { ScreenWakeLock.shared.clear() } }
     }
     /// The owner paused Poki (Pause, the Hands switch, Stop on the Live Activity), as opposed to the
     /// runner standing by on its own after the idle time. The bear sleeps and Hands reads off only for
@@ -495,6 +495,9 @@ final class AppModel {
         self.pairer = pairer
         // inFront starts true before the first scene callback, including a background launch.
         self.activity.canStart = { [weak self] in self?.inFront == true && UIApplication.shared.applicationState == .active }
+        self.activity.onOperationActiveChanged = { active in
+            ScreenWakeLock.shared.setActivityActive(active)
+        }
         host.update(key: identity.signingKey, hashes: identity.accessHashes)
         host.onConsent { [weak self] client, callback, connector in
             await self?.askToConnect(client: client, callback: callback, connector: connector) ?? false
@@ -2033,7 +2036,7 @@ final class AppModel {
         if status != runner { log.add("runner", "\(status.state)\(status.detail.map { ": \($0)" } ?? "")\(status.state == "failed" && runner.state != "failed" ? " [\(networkNote)]" : "")") }
         // Events from a launcher that was stopped for idle are old news.
         guard !runnerPaused else { return }
-        if status.state == "failed" { ScreenWakeLock.shared.setActive(false) }
+        if status.state == "failed" { ScreenWakeLock.shared.clear() }
         if preparingCellularImage, status.isRunning || status.state == "failed" || status.state == "waiting_network" {
             preparingCellularImage = false
         }
@@ -2354,7 +2357,7 @@ final class AppModel {
 
     func chatTaskStopped() {
         chatTaskActive = false
-        ScreenWakeLock.shared.setActive(false)
+        ScreenWakeLock.shared.clear()
         endLiveActivityTaskGeneration()
         lastShot = nil
         activity.stopRun()
