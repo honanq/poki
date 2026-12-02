@@ -110,6 +110,70 @@ final class MarqueeLayoutTests: XCTestCase {
         XCTAssertNotEqual(driver.offset, afterRelease, "Flick momentum must keep gliding after release")
     }
 
+    func testLegacyVisiblePillMovesOnDisplayFramesWithoutTouch() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        let row = LegacySwiftUIMarquee(speed: 20, spacing: 8, start: 64, edgeFade: 0,
+                                        running: true, active: true, loops: true, stopped: false,
+                                        content: AnyView(Button("Shortcut") {}.frame(width: 480, height: 48)
+                                            .background(PositionMarker())))
+        let host = UIHostingController(rootView: row)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        // Wait for the measured strip and its repeated copies, not just its initial placement.
+        XCTAssertTrue(waitUntil { Self.markers(in: window).count >= 3 })
+        let pill = try XCTUnwrap(Self.markers(in: window).first {
+            $0.convert($0.bounds, to: window).contains(CGPoint(x: window.bounds.midX, y: $0.convert($0.bounds, to: window).midY))
+        })
+        let start = pill.convert(.zero, to: window).x
+        XCTAssertTrue(waitUntil {
+            let distance = start - pill.convert(.zero, to: window).x
+            return pill.window === window && distance > 3 && distance < 60
+        }, "The same rendered pill should move left while the actual window is active")
+    }
+
+    func testLegacyInterruptedDragReleasesClockOnReturn() {
+        let driver = LegacyMarqueeDriver()
+        driver.speed = 20
+        driver.setPeriod(500, initialStart: 64)
+        driver.attach()
+        defer { driver.detach() }
+        driver.dragChanged(translationWidth: 12, translationHeight: 0)
+        XCTAssertTrue(driver.isDragging)
+        let held = driver.offset
+        driver.detach() // Losing the foreground need not deliver DragGesture.onEnded.
+        driver.attach()
+        XCTAssertFalse(driver.isDragging)
+        XCTAssertTrue(waitUntil { driver.offset > held + 3 })
+
+        driver.dragChanged(translationWidth: 12, translationHeight: 0)
+        let cancelled = driver.offset
+        driver.cancelDrag()
+        XCTAssertTrue(waitUntil { driver.offset > cancelled + 3 })
+    }
+
+    private struct PositionMarker: UIViewRepresentable {
+        final class Marker: UIView {}
+        func makeUIView(context: Context) -> Marker { Marker() }
+        func updateUIView(_ view: Marker, context: Context) {}
+    }
+
+    private static func markers(in view: UIView) -> [PositionMarker.Marker] {
+        if let marker = view as? PositionMarker.Marker { return [marker] }
+        return view.subviews.flatMap { markers(in: $0) }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) -> Bool {
+        let deadline = CACurrentMediaTime() + 3
+        while !condition(), CACurrentMediaTime() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return condition()
+    }
+
     func testLegacySwiftUIMarqueeDoesNotExpandParentContainerWidth() {
         let host = UIHostingController(rootView: VStack {
             LegacySwiftUIMarquee(

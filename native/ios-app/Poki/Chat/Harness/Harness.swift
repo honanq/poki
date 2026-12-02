@@ -291,6 +291,7 @@ enum Harness {
             if countedScroll { parts.append(countedScrollSection(includeReply: countedScrollReply)) }
             if SensesContext.offered { parts.append(SensesContext.brief) }
             if ApprovalClassifier.mode == .reply { parts.append(replyApprovals) }
+            if ApprovalClassifier.mode == .confirm { parts.append(buttonApprovals) }
             return (parts.joined(separator: "\n\n"), [])
         }
         let namedBundleIDs = AppIconStore.bundleIDs(namedIn: task)
@@ -325,6 +326,8 @@ enum Harness {
         // owner says yes to it, so the agent asks in words and tries again.
         if ApprovalClassifier.mode == .reply {
             parts.append(replyApprovals + (asking ? " Ask this in your reply, never with ask_user: ask_user is for choices, not permission." : ""))
+        } else if ApprovalClassifier.mode == .confirm {
+            parts.append(buttonApprovals)
         }
         parts.append(recipients)
         if includeMemoryAttribution ?? !SkillStore.shared.notes.isEmpty {
@@ -343,6 +346,7 @@ enum Harness {
     private static let recipients = "When the owner asks to send something and neither the request nor the long-term notes name the recipient, ask the owner who to send it to before acting."
 
     private static let replyApprovals = "Approvals in this chat come from the owner's messages. When a step is declined, do not tell the owner to tap anything: ask in plain words whether to run that named step, and resend the identical step once confirmed."
+    private static let buttonApprovals = "For a requested operation that Poki's tools guard, let the tool present its Allow or Don't Allow card. Wait in the target app; never open Poki, call finish_task, or ask in a chat reply or ask_user just to obtain permission. Respect denial or expiry; never substitute a chat answer for authorization. Ask separately if a genuine choice or missing information changes the task."
 
     /// The iPhone bundle ids of the apps the owner's request names, from the list behind the app pills
     /// (KnownApps). Without them the model guessed: a tester's 淘宝 and 美团 tasks (Nov 13 2026) were

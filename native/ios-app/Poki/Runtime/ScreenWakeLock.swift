@@ -9,6 +9,9 @@ import UIKit
 final class ScreenWakeLock {
     static let shared = ScreenWakeLock()
 
+    // Keep the non-input assertions during approval, but never tap outside a person's expanded card.
+    var allowsTouchPulse: @MainActor () -> Bool = { false }
+
     private var allowed = false
     private var coreActive = false
     private var activityActive = false
@@ -142,6 +145,7 @@ private enum RunnerKeepAwake {
             ]]
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        guard !Task.isCancelled, await MainActor.run(body: { ScreenWakeLock.shared.allowsTouchPulse() }) else { return }
         _ = await post("/actions", body: data)
     }
 

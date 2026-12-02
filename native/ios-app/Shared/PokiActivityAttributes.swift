@@ -60,15 +60,13 @@ struct PokiActivityAttributes: ActivityAttributes {
         var voice: Voice? = nil
         /// When the agent's current run of steps began.
         var since: Date?
-        /// Actions taken in the current run, and how many of them did not go through. Kept by
-        /// ActivityController. What the Live Activity shows as the step is `progress` (ActivityFace).
+        /// Finished screen tool calls (one per batch), and how many did not go through.
         var stepCount = 0
         var failedCount = 0
         /// The plan's steps (from 1) under which an action did not go through: their segments draw red.
         /// Optional so a state saved before this field still decodes. Kept by ActivityController.
         var failedSteps: [Int]? = nil
-        /// The step before the one under way, in English like `headline`: the expanded island shows
-        /// it ticked under the current one. Kept by ActivityController.
+        /// Safe action category of the latest finished screen call; nil on failure.
         var previous: String?
         /// When the run finished (phase `done`), so the summary shows a fixed duration.
         var endedAt: Date?
@@ -81,8 +79,7 @@ struct PokiActivityAttributes: ActivityAttributes {
         /// seconds. ActivityController clears it.
         var event: Event?
 
-        /// The plan the chat's model published: the Live Activity then counts the plan's steps, as the
-        /// chat's plan bubble does, not the single taps under them.
+        /// The model's reported plan, independent of the screen tool completions above.
         var plan: Plan?
     }
     /// report_plan's plan, in the model's own words: the Live Activity says the step under way as the
@@ -152,6 +149,9 @@ struct PendingApproval: Codable, Hashable {
 
     /// The card offers Don’t Ask Again.
     var offersStopAsking: Bool { stopsWhenOff == true }
+
+    /// Screen tool approval summaries are also raw step labels; other approval types have their own summary.
+    var lockScreenSummary: String { PokiState.screenAction(summary).map(ActivityWords.local) ?? summary }
 
     /// The approval as one short question, the same on every card, the island, the Lock Screen and
     /// the notification. It comes from the kind the rules saw in PokiCore's reason, never from the

@@ -498,6 +498,11 @@ final class AppModel {
         self.activity.onOperationActiveChanged = { active in
             ScreenWakeLock.shared.setActivityActive(active)
         }
+        ScreenWakeLock.shared.allowsTouchPulse = { [weak self] in
+            guard let self else { return false }
+            return ScreenWakeLock.shared.isActive && self.approvals.isEmpty && self.activeContextApprovalID == nil
+                && self.activity.state.allowsIdleTouch
+        }
         host.update(key: identity.signingKey, hashes: identity.accessHashes)
         host.onConsent { [weak self] client, callback, connector in
             await self?.askToConnect(client: client, callback: callback, connector: connector) ?? false
@@ -1370,7 +1375,7 @@ final class AppModel {
         launcherConfig = LauncherConfig(pairing_file: pairing, ddi_dir: AppFiles.ddiDirectory.path, in_process: automationPath == .inProcess, ddi_marker: Self.ddiMarker)
         lastAgentActivity = Date()
         // Away from Poki the runner (and with it iOS's automation banner) starts only when an agent asks.
-        standBy(reason: nil)
+        standBy(reason: nil, preserveChatPresentation: chatTaskActive && activity.isOperating)
         if pendingPrepareForTask, automationPath == .inProcess, runnerPaused, !probeDriven {
             pendingPrepareForTask = false
             runnerPaused = false
@@ -1682,16 +1687,18 @@ final class AppModel {
     }
 
     /// The runner is off and starts on the next agent request.
-    private func standBy(reason: String?, keepingDone: Bool = false) {
+    private func standBy(reason: String?, keepingDone: Bool = false, preserveChatPresentation: Bool = false) {
         preparingCellularImage = false
         runnerPaused = true
-        endLiveActivityTaskGeneration()
+        if !preserveChatPresentation { endLiveActivityTaskGeneration() }
         runner = RunnerStatus(state: "standby", detail: reason.map { "\($0). It starts again when an agent asks." } ?? "It starts when an agent asks.")
         host.update(runner: .starting(automationPath == .inProcess ? "opening the automation session" : "starting the runner"))
         host.setPaused(true)
         activityText = "Idle"
         activity.update { state in
             state.runnerPaused = true
+            // Runner setup may finish after the chat's foreground-only activity has already started.
+            if preserveChatPresentation { return }
             if state.phase == .stopped { return }
             // A task that just ended keeps its finished Live Activity, and one waiting on the owner
             // keeps what it asks.
@@ -1846,7 +1853,12 @@ final class AppModel {
         host.setPaused(false)
         lastAgentActivity = Date()
         log.add("runner", automationPath == .inProcess ? "\(asked): opening the automation session again" : "\(asked): starting the runner")
-        activity.update { $0.runnerPaused = false; $0.phase = .working; $0.headline = "Starting the runner"; $0.since = Date() }
+        activity.update { state in
+            state.runnerPaused = false
+            guard state.approval == nil, state.handoff == nil, state.question == nil else { return }
+            if chatTaskActive, state.phase == .working { return }
+            state.phase = .working; state.headline = "Starting the runner"; state.since = Date()
+        }
         if automationPath == .inProcess, runner.isRunning { warmInProcess(asked); return }
         launchRunner()
     }
@@ -2099,10 +2111,12 @@ final class AppModel {
         if status.state == "failed" {
             let title = Self.problemText(code: status.code, fix: status.fix ?? status.detail ?? "The runner stopped")
             activity.update { $0.phase = .problem; $0.label = "Runner Stopped"; $0.headline = title }
-        } else if activity.state.approval != nil || activity.state.handoff != nil {
+        } else if activity.state.approval != nil || activity.state.handoff != nil || activity.state.question != nil {
             // Runner readiness must not replace a decision waiting for the owner.
         } else if let step = stepUnderWay {
             activity.update { $0.phase = .working; $0.headline = step.summary; $0.since = step.started; $0.runnerPaused = false }
+        } else if chatTaskActive, activity.state.phase == .working {
+            // Between tools a readiness event describes the runner, not the end of this task.
         } else if !status.isRunning {
             activity.update { $0.phase = .idle; $0.headline = status.title }
         } else if activity.state.phase == .problem || activity.state.phase == .idle || activity.state.headline == "Starting the runner" || activity.state.headline == "Starting native services" {
@@ -2444,11 +2458,11 @@ final class AppModel {
     private var contextApprovalHandler: ((Bool) -> Void)?
     private var activeContextApprovalID: String?
 
-    func chatContextApprovalAsked(id: String, summary: String, expires: Date, decide: @escaping (Bool) -> Void) {
+    func chatContextApprovalAsked(id: String, expires: Date, decide: @escaping (Bool) -> Void) {
         let approval = PendingApproval(
             id: id,
             app: AppLocalization.text(LocalizedStringResource("Screen History")),
-            summary: String(summary.prefix(160)),
+            summary: AppLocalization.text(LocalizedStringResource("Share This From Screen History?")),
             reason: "screen_history",
             expires: expires,
             stopsWhenOff: false

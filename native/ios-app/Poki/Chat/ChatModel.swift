@@ -2328,12 +2328,13 @@ final class ChatModel {
                 setNote(.approval(note))
                 let ask = ContextAsk(expires: Date().addingTimeInterval(120))
                 Haptics.received()
-                app.chatContextApprovalAsked(id: ask.id.uuidString, summary: text, expires: ask.expires) { [weak self] allowed in
-                    self?.answerContext(allowed)
-                }
                 approved = await withCheckedContinuation { (waiting: CheckedContinuation<Bool?, Never>) in
                     contextAnswer = waiting
                     contextAsk = ask
+                    app.chatContextApprovalAsked(id: ask.id.uuidString, expires: ask.expires) { [weak self] allowed in
+                        guard self?.contextAsk?.id == ask.id, ask.expires > Date() else { return }
+                        self?.answerContext(allowed)
+                    }
                     Task { [weak self] in
                         try? await Task.sleep(for: .seconds(120))
                         if self?.contextAsk?.id == ask.id { self?.answerContext(nil) }

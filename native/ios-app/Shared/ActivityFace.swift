@@ -85,6 +85,8 @@ struct ActivityFace: Hashable {
         case app(String, since: Date?)
         /// How long the run has taken, counted up by the system.
         case elapsed(Date)
+        /// Successful screen calls, not the index of the model's plan.
+        case operations(completed: Int, action: String)
         /// Words and the setup checklist's fixed count ("2/6", "Stalled").
         case text(String, ActivityTone)
         /// The pairing code, tabular digits.
@@ -195,6 +197,14 @@ extension PokiActivityAttributes.Event {
 }
 
 extension PokiState {
+    /// Only the input-based keep-awake fallback needs this guard; a real sleep assertion stays held.
+    var allowsIdleTouch: Bool {
+        guard approval == nil, question == nil, handoff == nil else { return false }
+        switch phase {
+        case .approval, .deciding, .question, .handoff: return false
+        default: return true
+        }
+    }
     var hasThumbnail: Bool { thumbnailVersion > 0 }
 
     /// Nothing to say: no work, nobody needed, no talk with Poki. Where something else already says
@@ -221,6 +231,31 @@ extension PokiState {
         return min(max(plan.current, 1), plan.total)
     }
 
+    /// Tool labels may quote typed text, screen contents or an arbitrary key name. Only return known words.
+    static func screenAction(_ label: String) -> String? {
+        if label.contains(", then ") { return "Act on the screen" }
+        switch label {
+        case "Look at the screen", "Swipe up", "Swipe down", "Swipe left", "Swipe right",
+             "Zoom in", "Zoom out", "Drag", "Wait", "Act on the screen": return label
+        default: break
+        }
+        switch label.prefix(while: { $0 != " " }) {
+        case "Tap": return "Tap"
+        case "Type": return "Type"
+        case "Press": return "Press"
+        case "Swipe": return "Swipe"
+        case "Scroll": return "Scroll"
+        case "Open": return "Open an app"
+        case "Run", "Adjust": return "Act on the screen"
+        default: return nil
+        }
+    }
+
+    var operationHeadline: String {
+        if ActivityWords.statusLines.contains(headline) || headline == "Waiting for Split View" { return headline }
+        return Self.screenAction(headline) ?? "Act on the screen"
+    }
+
     /// What the run is doing, worded so a glance at the island says which part of the task this is
     /// (ESP-467): the plan's step under way in the model's words, else the task's name, else a line of
     /// Poki's own ("Thinking"). Never the action under it ("Tap “Send”"): on its own that says nothing
@@ -230,7 +265,6 @@ extension PokiState {
         if let words = taskWords { return words }
         if let to = plan?.to?.nonBlank { return String(activity: "Poki’s messaging \(to)") }
         if ActivityWords.statusLines.contains(headline) { return ActivityWords.local(headline) }
-        if let step = headline.nonBlank { return ActivityWords.label(step) }
         return nil
     }
 
@@ -313,11 +347,12 @@ extension PokiState {
                 case (nil, nil): return nil
                 }
             }()
-            let stepDetail: String? = {
-                guard taskWords != nil, let raw = headline.nonBlank, !ActivityWords.statusLines.contains(raw) else { return nil }
-                let translated = ActivityWords.label(raw)
-                return translated == doing ? nil : translated
-            }()
+            // A finished call advances the execution count; only report_plan advances the plan.
+            let completed = max(0, stepCount - failedCount)
+            let latest = previous.flatMap(Self.screenAction).map(ActivityWords.local)
+                ?? ActivityWords.local(failedCount > 0 ? "Failed" : "Act on the screen")
+            let stepDetail = stepCount > 0 ? "✓ \(completed) · \(latest)"
+                : Self.screenAction(headline).map(ActivityWords.local)
             return ActivityFace(
                 symbol: voice != nil ? "waveform" : "hand.tap.fill",
                 bear: .phone, size: .working,
@@ -327,13 +362,14 @@ extension PokiState {
                 subtitle: stepDetail,
                 bottom: .progress(line: name != nil || plan != nil || stepCount > 0, stop: true),
                 thumbnail: hasThumbnail ? .large : .none,
-                compact: workingCompact(app: inApp))
+                compact: stepCount > 0 ? .operations(completed: completed, action: latest)
+                    : workingCompact(app: inApp))
         case .approval:
             guard let approval else { return quietFace }
             let question = approval.question
             let detail: String? = {
                 let appName = AppName.display(approval.app) ?? approval.app.nonBlank
-                let summary = approval.summary.nonBlank
+                let summary = approval.lockScreenSummary.nonBlank
                 switch (appName, summary) {
                 case (let app?, let text?) where !text.contains(app): return "\(app) · \(text)"
                 case (_, let text?): return text

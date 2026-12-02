@@ -52,6 +52,7 @@ final class ActivityController {
     private var plainWaiting = false
     private var worker: Task<Void, Never>?
     private var tail: Task<Void, Never>?
+    private var updateSequence: UInt64 = 0
     private var finishTimer: Task<Void, Never>?
     private var chatOwnsCompletion = false
     private var foldTimer: Task<Void, Never>?
@@ -80,6 +81,8 @@ final class ActivityController {
         stateObserver = nil
         held = nil
     }
+
+    private var foregroundApprovalID: String?
 
     /// The phase and step iOS last reported holding for the activity.
     private var held: (phase: PokiState.Phase, step: Int)?
@@ -205,8 +208,8 @@ final class ActivityController {
                 // Under a plan, the step it went wrong in turns red.
                 if let step = state.plan?.current, !(state.failedSteps ?? []).contains(step) { state.failedSteps = (state.failedSteps ?? []) + [step] }
             }
-            // Only a step that went through is shown ticked under the next one.
-            state.previous = ok ? String(text.prefix(80)) : nil
+            // Never carry typed text or screen contents in the latest completed action.
+            state.previous = ok ? (PokiState.screenAction(text) ?? "Act on the screen") : nil
         }
         justRecorded = true
     }
@@ -258,8 +261,14 @@ final class ActivityController {
     /// Forces an immediate ActivityKit state refresh when returning to the background on iOS 17 so
     /// SpringBoard replaces any stale or loading Dynamic Island compact snapshot right away.
     func refreshPresentation() {
+        let deferred = foregroundApprovalID
+        foregroundApprovalID = nil
         guard activity != nil, !state.isQuiet else { return }
-        send(alert: nil, critical: true)
+        if state.phase == .approval, let ask = state.approval, ask.id == deferred, ask.expires > Date() {
+            send(alert: critical(ask.question, ask.lockScreenSummary), critical: true)
+        } else {
+            send(alert: nil, critical: true)
+        }
     }
 
     func update(_ change: (inout PokiState) -> Void) {
@@ -376,8 +385,9 @@ final class ActivityController {
         }
         // Approval: always pops up and lights the screen.
         if let approval = state.approval, approval.id != old.approval?.id {
-            alert = critical(approval.question, approval.summary)
-            attention = (approval.question, approval.summary)
+            // An alert while Poki is foregrounded may not expand until the owner leaves the app.
+            foregroundApprovalID = UIApplication.shared.applicationState == .background ? nil : approval.id
+            alert = critical(approval.question, approval.lockScreenSummary)
         }
         if state.approval == nil, let was = old.approval, state.phase != .stopped {
             state.decision = nil
@@ -585,22 +595,26 @@ final class ActivityController {
             self.plainWaiting = false
             self.budget.spend(at: Self.now())
             // The newest state, read now: everything since the first wait goes out as one update.
-            self.enqueue(self.content(), alert: nil)
+            self.enqueue(self.content(), alert: nil, replaceable: true)
         }
     }
 
     /// Updates go out one after another, so an alert is never overtaken by an older update.
-    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?) {
+    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?, replaceable: Bool = false) {
         guard let content, let activity else { return }
         let previous = tail
-        tally.sent += 1
+        updateSequence &+= 1
+        let sequence = updateSequence
         let queued = Date()
         tail = Task {
             await previous?.value
+            guard self.activity?.id == activity.id, !replaceable || sequence == self.updateSequence else { return }
             if alert != nil, content.state.phase == .approval,
-               self.state.phase != .approval || self.state.approval?.id != content.state.approval?.id {
+               self.state.phase != .approval || self.state.approval?.id != content.state.approval?.id ||
+               (content.state.approval?.expires ?? .distantPast) <= Date() {
                 return
             }
+            self.tally.sent += 1
             let began = Date()
             if let alert { await activity.update(content, alertConfiguration: alert) } else { await activity.update(content) }
             if self.activity?.id == activity.id { self.tally.answered += 1 }
@@ -622,6 +636,12 @@ final class ActivityController {
     /// so an update is never lost to size.
     private static func fittedState(_ original: PokiState) -> PokiState? {
         var state = original
+        if state.phase == .working || state.phase.holdsApproval {
+            state.headline = state.operationHeadline
+        }
+        if let approval = state.approval {
+            state.approval?.summary = approval.lockScreenSummary
+        }
         // The classifier uses these fields in the app; ActivityKit only needs the display data.
         state.approval?.session = nil
         state.approval?.intent = nil
@@ -643,7 +663,6 @@ final class ActivityController {
                 return String(text[..<end])
             }
             state.headline = shortened(state.headline, to: 160)
-            state.previous = nil
             state.result = state.result.map { shortened($0, to: 160) }
             state.task = state.task.map { shortened($0, to: 160) }
             if var plan = state.plan {

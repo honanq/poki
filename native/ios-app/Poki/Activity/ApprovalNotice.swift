@@ -42,9 +42,7 @@ enum ApprovalNotice {
         let content = UNMutableNotificationContent()
         // The one question, as on the card: from the rules' kind, never the agent's words.
         content.title = approval.question
-        if !approval.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            content.body = String(approval.summary.prefix(160))
-        }
+        content.body = String(approval.lockScreenSummary.prefix(160))
         content.categoryIdentifier = approval.offersStopAsking ? optionalCategory : category
         content.userInfo = ["approval": approval.id]
         content.sound = .default

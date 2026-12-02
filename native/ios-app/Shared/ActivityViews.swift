@@ -446,6 +446,10 @@ struct CompactTrailing: View {
             }
         case .elapsed(let since):
             RunTime(since: since, font: theme.narrowTimer, colour: palette.text, width: 26).frame(width: side, height: side)
+        case .operations(let completed, _):
+            Text(verbatim: "✓\(completed)").font(theme.narrowCount.monospacedDigit()).foregroundStyle(palette.accent)
+                .lineLimit(1).minimumScaleFactor(0.65)
+                .frame(maxWidth: 26).frame(width: side, height: side)
         case .text(let count, _) where count.contains("/") && count.count <= 5:
             Text(count).font(theme.narrowCount).foregroundStyle(palette.text)
                 .lineLimit(1).minimumScaleFactor(0.75)
@@ -479,6 +483,13 @@ struct CompactTrailing: View {
                 }
             case .elapsed(let since):
                 RunTime(since: since, font: theme.compact.monospacedDigit(), colour: palette.text, width: 42)
+            case .operations(let completed, let action):
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(verbatim: "✓ \(completed)").font(theme.compact.monospacedDigit()).foregroundStyle(palette.accent)
+                    Text(verbatim: action).font(theme.compactCount).foregroundStyle(palette.quiet)
+                }
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .frame(width: ActivityMetrics.compactWords, alignment: .trailing)
             case .text(let text, let tone):
                 Text(text).font(theme.compact).foregroundStyle(palette.color(tone))
                     .lineLimit(1).minimumScaleFactor(0.8)

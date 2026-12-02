@@ -509,7 +509,6 @@ struct HomePage<Footer: View>: View {
     var pick: (String) -> Void
     @ViewBuilder var footer: () -> Footer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.coveredByDrawer) private var covered
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -651,7 +650,7 @@ struct HomePage<Footer: View>: View {
     private func row(_ ideas: [HomeShortcut], at index: Int, speed: Double, start: CGFloat) -> some View {
         let signature = ideas.map { "\($0.id)|\($0.app)|\($0.appName)|\($0.text)" }.joined(separator: ";") + "|\(busy)|\(typeSize)"
         return Marquee(speed: speed, spacing: 8, start: start, edgeFade: 32, running: !reduceMotion && !DeviceStrain.shared.resting && !writing && !PerfSwitch.on(.pillsStill),
-                active: home && scenePhase == .active && !covered, loops: !voiceOver, stopped: busy, signature: signature) {
+                active: home && !covered, loops: !voiceOver, stopped: busy, signature: signature) {
             ForEach(ideas) { idea in shortcut(idea, row: index) }
         }
     }

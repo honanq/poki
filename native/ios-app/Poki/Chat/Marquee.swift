@@ -22,6 +22,7 @@ import UIKit
 
 struct Marquee<Content: View>: View {
     @Environment(\.pokiGlassDeferred) private var glassDeferred
+    @Environment(\.scenePhase) private var scenePhase
     /// Points a second: positive moves the row to the left, negative to the right.
     var speed: Double
     var spacing: CGFloat = 8
@@ -49,7 +50,7 @@ struct Marquee<Content: View>: View {
         if #available(iOS 18, *) {
             return AnyView(ModernMarqueeRepresentable(
                 speed: speed, spacing: spacing, start: start, edgeFade: edgeFade,
-                running: running, active: active, loops: loops, stopped: stopped,
+                running: running, active: active && scenePhase == .active, loops: loops, stopped: stopped,
                 signature: signature, glassDeferred: glassDeferred, content: content
             ))
         } else {
@@ -62,22 +63,19 @@ struct Marquee<Content: View>: View {
     }
 }
 
-/// Pure SwiftUI infinite marquee for iOS 17: avoids UIKit UIViewRepresentable + UIHostingController
-/// sizing/gesture stalls on iOS 17 by measuring one strip via GeometryReader, repeating enough copies,
-/// driving sub-pixel auto-scroll with an `@Observable` CADisplayLink driver (no state mutation inside
-/// view body), and handling finger drag + momentum directly with high-priority DragGesture.
+/// The iOS 17 strip uses SwiftUI for layout and dragging, and a display link for motion.
 @MainActor
 @Observable
 final class LegacyMarqueeDriver {
     var offset: Double = 0
-    var isDragging = false
+    var isDragging: Bool { dragBaseOffset != nil }
 
     @ObservationIgnored var period: Double = 0
     @ObservationIgnored var speed: Double = 0
     @ObservationIgnored var running = true { didSet { updateLink() } }
-    @ObservationIgnored var active = true { didSet { updateLink() } }
+    @ObservationIgnored var active = true { didSet { if !active { cancelDrag() }; updateLink() } }
     @ObservationIgnored var loops = true { didSet { updateLink() } }
-    @ObservationIgnored var stopped = false
+    @ObservationIgnored var stopped = false { didSet { if stopped { cancelDrag() }; updateLink() } }
 
     @ObservationIgnored private var link: CADisplayLink?
     @ObservationIgnored private var lastTimestamp: CFTimeInterval = 0
@@ -86,7 +84,6 @@ final class LegacyMarqueeDriver {
     @ObservationIgnored private var dragBaseOffset: Double?
     @ObservationIgnored private var resumeAt: CFTimeInterval = 0
     @ObservationIgnored private var initializedStart = false
-    @ObservationIgnored private var attached = false
 
     private final class DisplayTarget: NSObject {
         weak var driver: LegacyMarqueeDriver?
@@ -97,7 +94,6 @@ final class LegacyMarqueeDriver {
     }
 
     func attach() {
-        attached = true
         guard link == nil else { updateLink(); return }
         let displayLink = CADisplayLink(target: DisplayTarget(self), selector: #selector(DisplayTarget.tick(_:)))
         displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -107,14 +103,16 @@ final class LegacyMarqueeDriver {
     }
 
     func detach() {
-        attached = false
         link?.invalidate()
         link = nil
         lastTimestamp = 0
+        cancelDrag()
+        momentum = 0
+        velocity = 0
     }
 
     func setPeriod(_ newPeriod: Double, initialStart: Double) {
-        guard newPeriod > 0 else { return }
+        guard newPeriod.isFinite, newPeriod > 0 else { return }
         period = newPeriod
         if !initializedStart {
             initializedStart = true
@@ -129,7 +127,6 @@ final class LegacyMarqueeDriver {
         if dragBaseOffset == nil {
             guard abs(translationWidth) >= abs(translationHeight) * 0.7 else { return }
             dragBaseOffset = offset
-            isDragging = true
             velocity = 0
             momentum = 0
             updateLink()
@@ -141,10 +138,17 @@ final class LegacyMarqueeDriver {
     func dragEnded(translationWidth: CGFloat, predictedEndWidth: CGFloat) {
         guard dragBaseOffset != nil else { return }
         dragBaseOffset = nil
-        isDragging = false
         let extra = Double(predictedEndWidth - translationWidth)
         momentum = max(-1400, min(1400, -extra * 3.5))
         resumeAt = CACurrentMediaTime() + MarqueeScrollView.rest
+        updateLink()
+    }
+
+    // SwiftUI resets GestureState on cancellation, when DragGesture.onEnded is not called.
+    func cancelDrag() {
+        guard isDragging else { return }
+        dragBaseOffset = nil
+        resumeAt = 0
         updateLink()
     }
 
@@ -157,7 +161,8 @@ final class LegacyMarqueeDriver {
 
     private func updateLink() {
         guard let link else { return }
-        let needed = attached && active && loops && (running || abs(velocity) > 0.05 || abs(momentum) > 4 || isDragging)
+        let needed = active && loops && period > 0 && !stopped && !isDragging
+            && (running || abs(velocity) > 0.05 || abs(momentum) > 4)
         if link.isPaused != !needed {
             link.isPaused = !needed
             lastTimestamp = 0
@@ -165,7 +170,7 @@ final class LegacyMarqueeDriver {
     }
 
     private func tick(_ link: CADisplayLink) {
-        let now = link.targetTimestamp
+        let now = link.timestamp
         let dt = lastTimestamp > 0 ? min(max(0, now - lastTimestamp), 0.1) : 0
         lastTimestamp = now
         guard loops, period > 0, dt > 0 else { return }
@@ -215,6 +220,7 @@ struct LegacySwiftUIMarquee: View {
     var content: AnyView
 
     @State private var driver = LegacyMarqueeDriver()
+    @GestureState private var dragRecognized = false
     @State private var singleWidth: CGFloat = 0
     @State private var stripHeight: CGFloat = 48
 
@@ -261,6 +267,7 @@ struct LegacySwiftUIMarquee: View {
                 .mask(edgeMask)
                 .highPriorityGesture(
                     DragGesture(minimumDistance: 8, coordinateSpace: .local)
+                        .updating($dragRecognized) { _, recognized, _ in recognized = true }
                         .onChanged { value in
                             driver.dragChanged(translationWidth: value.translation.width, translationHeight: value.translation.height)
                         }
@@ -268,16 +275,14 @@ struct LegacySwiftUIMarquee: View {
                             driver.dragEnded(translationWidth: value.translation.width, predictedEndWidth: value.predictedEndTranslation.width)
                         }
                 )
-                .onAppear {
-                    syncDriver()
-                    driver.attach()
+                .onChange(of: dragRecognized) { _, recognized in
+                    if !recognized { driver.cancelDrag() }
                 }
-                .onDisappear { driver.detach() }
-                .onChange(of: speed) { _, _ in syncDriver() }
-                .onChange(of: running) { _, _ in syncDriver() }
-                .onChange(of: active) { _, _ in syncDriver() }
-                .onChange(of: loops) { _, _ in syncDriver() }
-                .onChange(of: stopped) { _, _ in syncDriver() }
+                .background {
+                    LegacyMarqueeClock(driver: driver, speed: speed, running: running,
+                                       active: active, stopped: stopped)
+                        .allowsHitTesting(false)
+                }
         }
     }
 
@@ -295,16 +300,8 @@ struct LegacySwiftUIMarquee: View {
         }
     }
 
-    private func syncDriver() {
-        driver.speed = speed
-        driver.running = running
-        driver.active = active
-        driver.loops = loops
-        driver.stopped = stopped
-    }
-
     private func recordSize(_ size: CGSize) {
-        let nextWidth = size.width > 0 && abs(size.width - singleWidth) > 0.5 ? size.width : nil
+        let nextWidth = size.width.isFinite && size.width > 0 && abs(size.width - singleWidth) > 0.5 ? size.width : nil
         let nextHeight = size.height > 0 && abs(size.height - stripHeight) > 0.5 ? size.height : nil
         guard nextWidth != nil || nextHeight != nil else { return }
         DispatchQueue.main.async {
@@ -319,6 +316,52 @@ struct LegacySwiftUIMarquee: View {
     }
 }
 
+/// An iOS 17 hosting view can have an inactive SwiftUI scenePhase even in a visible window.
+/// Bind the link to the viewport's own scene, not to one of its moving copies.
+private struct LegacyMarqueeClock: UIViewRepresentable {
+    let driver: LegacyMarqueeDriver
+    let speed: Double
+    let running: Bool
+    let active: Bool
+    let stopped: Bool
+
+    final class ClockView: UIView {
+        weak var driver: LegacyMarqueeDriver?
+        private weak var observedScene: UIWindowScene?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            let center = NotificationCenter.default
+            if let old = observedScene {
+                center.removeObserver(self, name: UIScene.didActivateNotification, object: old)
+                center.removeObserver(self, name: UIScene.willDeactivateNotification, object: old)
+            }
+            observedScene = window?.windowScene
+            guard let scene = observedScene else { driver?.detach(); return }
+            center.addObserver(self, selector: #selector(activate), name: UIScene.didActivateNotification, object: scene)
+            center.addObserver(self, selector: #selector(deactivate), name: UIScene.willDeactivateNotification, object: scene)
+            if scene.activationState == .foregroundActive { driver?.attach() } else { driver?.detach() }
+        }
+
+        @objc private func activate(_ note: Notification) { driver?.attach() }
+        @objc private func deactivate(_ note: Notification) { driver?.detach() }
+    }
+
+    func makeUIView(context: Context) -> ClockView {
+        let view = ClockView()
+        view.driver = driver
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: ClockView, context: Context) {
+        driver.speed = speed
+        driver.running = running
+        driver.active = active
+        driver.stopped = stopped
+    }
+}
+
 private struct LegacySizeProbe: UIViewRepresentable {
     var onMeasure: (CGSize) -> Void
 
@@ -329,7 +372,7 @@ private struct LegacySizeProbe: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             let size = bounds.size
-            guard size.width > 0, size.height > 0,
+            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
                   abs(size.width - lastReported.width) > 0.5 || abs(size.height - lastReported.height) > 0.5 else { return }
             lastReported = size
             onMeasure?(size)
@@ -344,9 +387,7 @@ private struct LegacySizeProbe: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: ProbeView, context: Context) {
-        uiView.onMeasure = onMeasure
-    }
+    func updateUIView(_ uiView: ProbeView, context: Context) { uiView.onMeasure = onMeasure }
 }
 
 private struct LegacyMarqueeStrip: View {

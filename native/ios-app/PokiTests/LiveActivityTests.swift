@@ -308,28 +308,29 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(controller.state.app, "WeChat")
     }
 
-    /// Live Activity displays active plan progress ("2/5") and the current step label so the owner
-    /// can judge execution progress directly from the Dynamic Island without reopening the chat.
+    /// A plan names the goal. Its fraction is never a count of completed screen calls.
     func testWorkingFaceShowsPlanProgressAndCurrentStep() {
         let start = Date(timeIntervalSince1970: 1_000_000)
         var state = PokiState(phase: .working, headline: "Tap “Send”", thumbnailVersion: 0)
         state.app = "Messages"
         state.since = start
         state.stepCount = 7
+        state.previous = "Tap"
         state.plan = .init(steps: ["Open Messages", "Open the chat", "Write it", "Check it", "Send it"], current: 2)
 
         let planned = state.face
         XCTAssertEqual(planned.kicker, "Messages · 2/5")
-        XCTAssertEqual(planned.compact, .text("2/5", .accent))
+        XCTAssertEqual(planned.compact, .operations(completed: 7, action: ActivityWords.local("Tap")))
         XCTAssertEqual(planned.content, "Open the chat")
-        XCTAssertEqual(planned.subtitle, ActivityWords.label("Tap “Send”"))
+        XCTAssertEqual(planned.subtitle, "✓ 7 · \(ActivityWords.local("Tap"))")
         XCTAssertEqual(planned.bottom, .progress(line: true, stop: true))
 
         state.plan = nil
         let unplanned = state.face
         XCTAssertEqual(unplanned.kicker, "Messages")
-        XCTAssertEqual(unplanned.compact, ActivityFace.workingTrailing == .icon ? .app("Messages", since: start) : .elapsed(start))
-        XCTAssertEqual(unplanned.content, ActivityWords.label("Tap “Send”"))
+        XCTAssertEqual(unplanned.compact, planned.compact)
+        XCTAssertEqual(unplanned.content, StatusWord.running.text)
+        XCTAssertEqual(unplanned.subtitle, planned.subtitle)
         XCTAssertEqual(unplanned.bottom, .progress(line: true, stop: true))
 
         state.phase = .done
@@ -337,6 +338,73 @@ final class LiveActivityTests: XCTestCase {
         state.plan = .init(steps: ["Open Messages", "Send it"], current: 2, title: "Text Mom")
         XCTAssertEqual(state.face.content, "Text Mom")
         XCTAssertEqual(state.face.subtitle, "Took 1:24")
+    }
+
+    func testWaitingForOwnerDisablesOnlyTheInputBasedWakeFallback() {
+        var state = PokiState(phase: .working, headline: "Thinking", thumbnailVersion: 0)
+        XCTAssertTrue(state.allowsIdleTouch)
+        for phase: PokiState.Phase in [.approval, .deciding, .question, .handoff] {
+            state.phase = phase
+            XCTAssertFalse(state.allowsIdleTouch)
+        }
+        state.phase = .working
+        state.approval = .init(id: "pending", app: "Notes", summary: "Edit", reason: "Owner", expires: .now.addingTimeInterval(60))
+        XCTAssertFalse(state.allowsIdleTouch)
+    }
+
+    func testFinishedScreenCallsAdvanceWhileReportedPlanStaysOnOne() throws {
+        let activity = ActivityController()
+        activity.update {
+            $0.phase = .working; $0.headline = "Thinking"
+            $0.plan = .init(steps: ["Find a note", "Check it"], current: 1)
+        }
+        XCTAssertEqual(activity.state.face.compact, .text("1/2", .accent))
+
+        for number in 1...3 {
+            activity.update { $0.headline = "Tap “private screen value”" }
+            XCTAssertEqual(activity.state.stepCount, number - 1, "Starting a call is not a completion")
+            activity.record(step: "Tap “private screen value”", ok: true)
+            let snapshot = try XCTUnwrap(activity.content()).state
+            XCTAssertEqual(snapshot.face.compact, .operations(completed: number, action: ActivityWords.local("Tap")))
+            XCTAssertEqual(snapshot.face.subtitle, "✓ \(number) · \(ActivityWords.local("Tap"))")
+            XCTAssertEqual(snapshot.plan?.current, 1)
+        }
+        activity.update { $0.headline = "Look at the screen" }
+        XCTAssertEqual(activity.state.face.compact, .operations(completed: 3, action: ActivityWords.local("Tap")))
+        activity.record(step: "Look at the screen", ok: false)
+        XCTAssertEqual(activity.state.face.compact, .operations(completed: 3, action: ActivityWords.local("Failed")))
+        activity.update { $0.plan?.current = 2 }
+        XCTAssertEqual(activity.state.face.content, "Check it")
+        activity.finishNow(alert: false)
+        activity.update { $0.phase = .working; $0.headline = "Thinking" }
+        XCTAssertEqual(activity.state.stepCount, 0)
+        XCTAssertNil(activity.state.previous)
+    }
+
+    func testRawInputDoesNotReachAnActivitySnapshotOrDisplaceApproval() throws {
+        let activity = ActivityController()
+        let expiry = Date().addingTimeInterval(90)
+        let secret = "private-key-9381"
+        for label in ["Type “\(secret)”", "Tap “field”, then type “\(secret)”", "Press \(secret)", "Type 20 hidden characters"] {
+            activity.update { $0.phase = .working; $0.headline = label }
+            activity.record(step: label, ok: true)
+            let payload = try XCTUnwrap(activity.content()).state
+            let bytes = try JSONEncoder().encode(payload)
+            XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains(secret))
+            XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("hidden characters"))
+        }
+        activity.update {
+            $0.phase = .approval
+            $0.approval = .init(id: "a", app: "Notes", summary: "Type “\(secret)”", reason: "typing into a password", expires: expiry)
+        }
+        activity.update { $0.phase = .working; $0.headline = "Type “\(secret)”" }
+        activity.record(step: "Type “\(secret)”", ok: true)
+        let content = try XCTUnwrap(activity.content())
+        XCTAssertEqual(content.state.face.bottom, .approval(id: "a"))
+        XCTAssertEqual(content.staleDate, expiry)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(content.state), as: UTF8.self).contains(secret))
+        activity.update { $0.approval = nil; $0.phase = .working }
+        XCTAssertEqual(activity.state.face.compact, .operations(completed: 5, action: ActivityWords.local("Type")))
     }
 
     /// ESP-954: a finished run says Done once, over what the run came to. The island said it twice
@@ -532,6 +600,27 @@ final class LiveActivityTests: XCTestCase {
             runningSession = nil
         }
         super.tearDown()
+    }
+
+    func testConnectingRunnerDuringChatKeepsItsForegroundActivity() async throws {
+        try await withFinishWindow(dynamicIsland: true) {
+            try await withSessionApp { app, activities in
+                app.becameActive()
+                await app.chatTaskBegan()
+                let activity = try XCTUnwrap(activities().first)
+                app.startSession()
+                app.wakeRunner()
+                app.runnerChanged(RunnerStatus(state: "running"))
+                app.wentToBackground()
+                app.chatPlan(steps: ["Open Notes", "Check"], current: 2, title: nil, to: nil)
+                for _ in 0..<100 where activity.content.state.plan?.current != 2 {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                XCTAssertEqual(activities().map(\.id), [activity.id])
+                XCTAssertEqual(activity.content.state.phase, .working)
+                XCTAssertEqual(activity.content.state.plan?.current, 2)
+            }
+        }
     }
 
     func testLiveActivityLeavesUpdateNotificationsIntact() async throws {
