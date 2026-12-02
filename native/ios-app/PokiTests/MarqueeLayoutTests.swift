@@ -114,12 +114,11 @@ final class MarqueeLayoutTests: XCTestCase {
         let host = UIHostingController(rootView: VStack {
             LegacySwiftUIMarquee(
                 speed: 20, spacing: 8, start: 64, edgeFade: 32,
-                running: true, active: true, loops: true, stopped: false
-            ) {
-                ForEach(0..<4, id: \.self) { index in
+                running: true, active: true, loops: true, stopped: false,
+                content: AnyView(ForEach(0..<4, id: \.self) { index in
                     Text("Suggestion \(index)").frame(width: 220, height: 48)
-                }
-            }
+                })
+            )
         })
         let fitted = host.sizeThatFits(in: CGSize(width: 390, height: 844))
         XCTAssertLessThanOrEqual(fitted.width, 390.5, "Marquee must never expand the parent HomePage/ChatView wider than the screen")

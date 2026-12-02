@@ -43,18 +43,21 @@ struct Marquee<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
+        // Always return AnyView here so SwiftUI on iOS 17 never synthesizes a deeply nested
+        // `_ConditionalContent<ModernMarqueeRepresentable<Content>, LegacySwiftUIMarquee>`
+        // generic metadata type inside HomePage/ChatView on launch.
         if #available(iOS 18, *) {
-            ModernMarqueeRepresentable(
+            return AnyView(ModernMarqueeRepresentable(
                 speed: speed, spacing: spacing, start: start, edgeFade: edgeFade,
                 running: running, active: active, loops: loops, stopped: stopped,
                 signature: signature, glassDeferred: glassDeferred, content: content
-            )
+            ))
         } else {
-            LegacySwiftUIMarquee(
+            return AnyView(LegacySwiftUIMarquee(
                 speed: speed, spacing: spacing, start: start, edgeFade: edgeFade,
                 running: running, active: active, loops: loops, stopped: stopped,
-                content: content
-            )
+                content: AnyView(content)
+            ))
         }
     }
 }
@@ -200,7 +203,7 @@ final class LegacyMarqueeDriver {
     }
 }
 
-struct LegacySwiftUIMarquee<Content: View>: View {
+struct LegacySwiftUIMarquee: View {
     var speed: Double
     var spacing: CGFloat
     var start: CGFloat
@@ -209,10 +212,9 @@ struct LegacySwiftUIMarquee<Content: View>: View {
     var active: Bool
     var loops: Bool
     var stopped: Bool
-    var content: Content
+    var content: AnyView
 
     @State private var driver = LegacyMarqueeDriver()
-    @State private var containerWidth: CGFloat = 0
     @State private var singleWidth: CGFloat = 0
     @State private var stripHeight: CGFloat = 48
 
@@ -222,8 +224,8 @@ struct LegacySwiftUIMarquee<Content: View>: View {
 
     private var copyCount: Int {
         guard loops, period > 0 else { return 1 }
-        let visible = max(Double(containerWidth), 390)
-        return max(4, Int(((visible + Double(spacing)) / period).rounded(.up)) + 3)
+        let visible = max(Double(UIScreen.main.bounds.width), 390)
+        return max(3, min(6, Int(((visible + Double(spacing)) / period).rounded(.up)) + 2))
     }
 
     var body: some View {
@@ -234,39 +236,25 @@ struct LegacySwiftUIMarquee<Content: View>: View {
             }
             .frame(height: max(48, stripHeight))
         } else {
-            let displayed = driver.wrapped(driver.offset)
             // Keep the marquee's own layout width strictly bounded to its parent container width
             // (`Color.clear` fills only the proposed viewport width), and draw the wider repeated
             // strip inside an `.overlay(alignment: .leading)` so `.fixedSize()` can NEVER expand
-            // the enclosing HomePage / ChatView ZStack width to thousands of points.
+            // the enclosing HomePage / ChatView ZStack width.
+            // Reading `driver.offset` is isolated inside `LegacyMarqueeStrip` so 60Hz ticks do NOT
+            // re-evaluate the parent view, probe GeometryReaders, or edgeMask every frame.
             Color.clear
                 .frame(maxWidth: .infinity)
                 .frame(height: max(48, stripHeight))
                 .overlay(alignment: .leading) {
-                    ZStack(alignment: .leading) {
-                        // Hidden single-copy probe measures the true natural width & height of one cycle.
-                        HStack(spacing: spacing) { content }
-                            .fixedSize()
-                            .background(
-                                GeometryReader { geo in
-                                    Color.clear
-                                        .onAppear { recordSize(geo.size) }
-                                        .onChange(of: geo.size) { _, newSize in recordSize(newSize) }
-                                }
-                            )
-                            .hidden()
-                            .allowsHitTesting(false)
-
-                        // Visible repeated strip shifted by (-period - displayed) so copy 0 sits to the
-                        // left and copies 1..N fill and extend past the right edge seamlessly.
-                        HStack(spacing: spacing) {
-                            ForEach(0..<copyCount, id: \.self) { _ in
-                                HStack(spacing: spacing) { content }
-                            }
-                        }
-                        .fixedSize()
-                        .offset(x: period > 0 ? -CGFloat(period + displayed) : -start)
-                    }
+                    LegacyMarqueeStrip(
+                        driver: driver,
+                        spacing: spacing,
+                        start: start,
+                        period: period,
+                        copyCount: copyCount,
+                        content: content,
+                        onMeasure: recordSize
+                    )
                 }
                 .contentShape(Rectangle())
                 .clipped()
@@ -279,13 +267,6 @@ struct LegacySwiftUIMarquee<Content: View>: View {
                         .onEnded { value in
                             driver.dragEnded(translationWidth: value.translation.width, predictedEndWidth: value.predictedEndTranslation.width)
                         }
-                )
-                .background(
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { containerWidth = geo.size.width }
-                            .onChange(of: geo.size.width) { _, w in containerWidth = w }
-                    }
                 )
                 .onAppear {
                     syncDriver()
@@ -301,18 +282,14 @@ struct LegacySwiftUIMarquee<Content: View>: View {
     }
 
     @ViewBuilder private var edgeMask: some View {
-        if edgeFade > 0, containerWidth > 2 * edgeFade {
-            let stop = Double(edgeFade / containerWidth)
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .black, location: stop),
-                    .init(color: .black, location: 1 - stop),
-                    .init(color: .clear, location: 1)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
+        if edgeFade > 0 {
+            HStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: edgeFade)
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: edgeFade)
+            }
         } else {
             Color.black
         }
@@ -327,13 +304,74 @@ struct LegacySwiftUIMarquee<Content: View>: View {
     }
 
     private func recordSize(_ size: CGSize) {
-        if size.width > 0, abs(size.width - singleWidth) > 0.5 {
-            singleWidth = size.width
-            driver.setPeriod(Double(size.width + spacing), initialStart: Double(start))
+        let nextWidth = size.width > 0 && abs(size.width - singleWidth) > 0.5 ? size.width : nil
+        let nextHeight = size.height > 0 && abs(size.height - stripHeight) > 0.5 ? size.height : nil
+        guard nextWidth != nil || nextHeight != nil else { return }
+        DispatchQueue.main.async {
+            if let nextWidth {
+                singleWidth = nextWidth
+                driver.setPeriod(Double(nextWidth + spacing), initialStart: Double(start))
+            }
+            if let nextHeight {
+                stripHeight = nextHeight
+            }
         }
-        if size.height > 0, abs(size.height - stripHeight) > 0.5 {
-            stripHeight = size.height
+    }
+}
+
+private struct LegacySizeProbe: UIViewRepresentable {
+    var onMeasure: (CGSize) -> Void
+
+    final class ProbeView: UIView {
+        var onMeasure: ((CGSize) -> Void)?
+        private var lastReported: CGSize = .zero
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let size = bounds.size
+            guard size.width > 0, size.height > 0,
+                  abs(size.width - lastReported.width) > 0.5 || abs(size.height - lastReported.height) > 0.5 else { return }
+            lastReported = size
+            onMeasure?(size)
         }
+    }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onMeasure = onMeasure
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.onMeasure = onMeasure
+    }
+}
+
+private struct LegacyMarqueeStrip: View {
+    var driver: LegacyMarqueeDriver
+    var spacing: CGFloat
+    var start: CGFloat
+    var period: Double
+    var copyCount: Int
+    var content: AnyView
+    var onMeasure: (CGSize) -> Void
+
+    var body: some View {
+        let displayed = driver.wrapped(driver.offset)
+        HStack(spacing: spacing) {
+            ForEach(0..<copyCount, id: \.self) { index in
+                if index == 0 {
+                    HStack(spacing: spacing) { content }
+                        .background(LegacySizeProbe(onMeasure: onMeasure))
+                } else {
+                    HStack(spacing: spacing) { content }
+                }
+            }
+        }
+        .fixedSize()
+        .offset(x: period > 0 ? -CGFloat(period + displayed) : -start)
     }
 }
 
