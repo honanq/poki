@@ -72,6 +72,8 @@ public struct CoreConfig: Sendable {
     /// host turns it off (the app's Testing Options).
     public var quickRead: @Sendable () -> Bool = { true }
     public var screenHistory: ScreenHistorySource?
+    /// True through a screen task and its return to the origin, false after finish or failure to start.
+    public var screenActivity: @Sendable (Bool) -> Void = { _ in }
 
     public init(runnerURL: URL = URL(string: "http://127.0.0.1:8100")!, sensitive: SensitivityRules = SensitivityRules(), approvalWait: Double = 115, toolDeadline: Double = 25, actionCap: Double = 6, readTimeout: Double = 4, busyWait: Double = 2, runnerWait: Double = 15, treeFormat: String = "xml", ownApps: [String] = ["nz.zheha.poki"], accessibilityDeadline: Double = 2, taskGap: Double = 300, humanize: Bool? = nil, screenHistory: ScreenHistorySource? = nil) {
         self.accessibilityDeadline = accessibilityDeadline
@@ -575,6 +577,10 @@ public final class PokiCore: @unchecked Sendable {
         defer { gate.leave() }
         if ifNoLocalWorkspace, computer.hasLocalWorkspace { return nil }
         if let session, !computer.ownsTask(session: session) { return nil }
+        if switching { config.screenActivity(true) }
+        defer {
+            if computer.origin == nil, !computer.hasLocalWorkspace { config.screenActivity(false) }
+        }
         if let activeTask = computer.recordingTask { taskScreenshots.clear(task: activeTask) }
         guard switching else {
             if session != nil, computer.hasLocalWorkspace { return await computer.returnToOrigin() }
@@ -801,6 +807,7 @@ public final class PokiCore: @unchecked Sendable {
         defer { gate.leave() }
         guard computer.ownsTask(session: session) else { return }
         computer.forgetTask(discardingPane: true)
+        config.screenActivity(false)
     }
 
     public func clearWorkspacePaneForSetup(session: String) async -> Bool {
@@ -893,6 +900,11 @@ public final class PokiCore: @unchecked Sendable {
             gate.leave()
             return ToolResult(text: "another task is using Split View; wait for it to finish", jpeg: nil, isError: true)
         }
+        guard !Task.isCancelled else {
+            gate.leave()
+            return ToolResult(text: "not_sent: the task was stopped; nothing was sent.", jpeg: nil, isError: true)
+        }
+        config.screenActivity(true)
         let gateWaited = now() - received
         gate.current = "\(name): \(activity.summary)"
         emit(.toolStarted(activity))
@@ -932,6 +944,7 @@ public final class PokiCore: @unchecked Sendable {
             output.text += "\nscreenshot_id: \(id)"
         }
         gate.current = nil
+        if computer.origin == nil, !computer.hasLocalWorkspace { config.screenActivity(false) }
         gate.leave()
         // The MCP's own time around the tool (gym: a call measured 25.5 s outside against 9.2 s
         // inside): the wait for the call before, and the answer's making after.

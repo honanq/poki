@@ -36,6 +36,15 @@ final class LiveCore: CoreSession {
         config.appNames = { SpeedOptions.appNames }
         config.quickRead = { SpeedOptions.quickRead }
         config.screenHistory = HistoryStore.agentSource
+        config.screenActivity = { active in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { ScreenWakeLock.shared.setActive(active) }
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { ScreenWakeLock.shared.setActive(active) }
+                }
+            }
+        }
         core = PokiCore(config: config, host: host, transport: transport)
         (events, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(64))
         let continuation = self.continuation

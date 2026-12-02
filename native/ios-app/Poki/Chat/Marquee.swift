@@ -122,6 +122,9 @@ final class MarqueeScrollView: UIScrollView {
         super.init(frame: frame)
         showsHorizontalScrollIndicator = false
         showsVerticalScrollIndicator = false
+        alwaysBounceHorizontal = true
+        alwaysBounceVertical = false
+        isDirectionalLockEnabled = true
         scrollsToTop = false
         // The pills' glass and its shadow reach past the row, as `scrollClipDisabled` allowed before.
         clipsToBounds = false
@@ -159,15 +162,26 @@ final class MarqueeScrollView: UIScrollView {
     private func measure() {
         stale = false
         laidWidth = bounds.width
-        let open = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        var size = host.sizeThatFits(in: open)
+        // A fixed-size SwiftUI row reports its full ideal width from a finite viewport proposal.
+        // An effectively infinite proposal can produce unusable hosting geometry on iOS 17.
+        let proposal = CGSize(width: max(bounds.width, 1), height: max(bounds.height, stripHeight))
+        var size = host.sizeThatFits(in: proposal)
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
+            stale = true
+            return
+        }
         if loops, size.width > 0 {
             let one = (size.width + spacing) / CGFloat(copies)
             let needed = max(4, Int(((bounds.width + spacing) / one).rounded(.up)) + 3)
             if needed != copies, let make {
                 copies = needed
                 host.rootView = make(copies)
-                size = host.sizeThatFits(in: open)
+                let resized = host.sizeThatFits(in: proposal)
+                guard resized.width.isFinite, resized.height.isFinite, resized.width > 0, resized.height > 0 else {
+                    stale = true
+                    return
+                }
+                size = resized
             }
             period = (size.width + spacing) / CGFloat(copies)
         } else {
@@ -175,7 +189,7 @@ final class MarqueeScrollView: UIScrollView {
         }
         host.view.bounds = CGRect(origin: .zero, size: size)
         host.view.center = CGPoint(x: size.width / 2, y: size.height / 2)
-        contentSize = CGSize(width: size.width, height: 0)
+        contentSize = CGSize(width: size.width, height: size.height)
         if abs(size.height - stripHeight) > 0.5, size.height > 0 {
             stripHeight = size.height
             invalidateIntrinsicContentSize()
@@ -225,7 +239,10 @@ final class MarqueeScrollView: UIScrollView {
         super.didMoveToWindow()
         link?.invalidate()
         link = nil
+        last = 0
         guard window != nil else { return }
+        stale = true
+        setNeedsLayout()
         let link = CADisplayLink(target: self, selector: #selector(tick))
         // 60 frames a second. At 18 to 20 points a second that is a third of a point, one pixel on a
         // 3x screen, a frame: as even a glide as 120 gives, and the page is not drawn twice as often

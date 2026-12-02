@@ -63,7 +63,9 @@ final class AppModel {
     let voice: VoiceModel
     private(set) var runner = RunnerStatus.idle
     private(set) var relayStatus = RelayStatus.off
-    private(set) var sessionOn = false
+    private(set) var sessionOn = false {
+        didSet { ScreenWakeLock.shared.setAllowed(sessionOn) }
+    }
     private(set) var activityText = "Idle"
     private(set) var lastAction: String?
     private(set) var approvals: [PendingApproval] = []
@@ -81,7 +83,9 @@ final class AppModel {
     /// task or an agent's session begins or ends, so one task never shows another's screen.
     private(set) var lastShot: UIImage?
     /// The runner is stopped until the next agent request (idle, or the owner tapped Stop runner).
-    private(set) var runnerPaused = false
+    private(set) var runnerPaused = false {
+        didSet { if runnerPaused { ScreenWakeLock.shared.setActive(false) } }
+    }
     /// The owner paused Poki (Pause, the Hands switch, Stop on the Live Activity), as opposed to the
     /// runner standing by on its own after the idle time. The bear sleeps and Hands reads off only for
     /// this one: standing by after a quiet minute is still ready. Cleared when the runner starts again.
@@ -621,6 +625,7 @@ final class AppModel {
     }
 
     isolated deinit {
+        ScreenWakeLock.shared.setAllowed(false)
         idleTimer?.invalidate()
         handoffTimer?.invalidate()
         if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
@@ -2028,6 +2033,7 @@ final class AppModel {
         if status != runner { log.add("runner", "\(status.state)\(status.detail.map { ": \($0)" } ?? "")\(status.state == "failed" && runner.state != "failed" ? " [\(networkNote)]" : "")") }
         // Events from a launcher that was stopped for idle are old news.
         guard !runnerPaused else { return }
+        if status.state == "failed" { ScreenWakeLock.shared.setActive(false) }
         if preparingCellularImage, status.isRunning || status.state == "failed" || status.state == "waiting_network" {
             preparingCellularImage = false
         }
@@ -2347,6 +2353,8 @@ final class AppModel {
     func chatReleasesRun() { activity.setChatOwnsCompletion(false) }
 
     func chatTaskStopped() {
+        chatTaskActive = false
+        ScreenWakeLock.shared.setActive(false)
         endLiveActivityTaskGeneration()
         lastShot = nil
         activity.stopRun()
@@ -2357,7 +2365,8 @@ final class AppModel {
     /// model thinks, never reads as the end of the run (ESP-954).
     func chatTaskBegan(splitViewSession: String? = nil) async {
         log.add("session-timing", String(format: "task_submitted uptime=%.6f", ProcessInfo.processInfo.systemUptime))
-        chatTaskActive = automationPath == .inProcess
+        // The runner backend also stays in its task while the model thinks between screen calls.
+        chatTaskActive = true
         endLiveActivityTaskGeneration()
         if chatTaskActive { lastAgentActivity = Date() }
         if automationPath == .inProcess {
