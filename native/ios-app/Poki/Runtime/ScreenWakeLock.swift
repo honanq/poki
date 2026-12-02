@@ -11,15 +11,15 @@ final class ScreenWakeLock {
     private(set) var isActive = false
     private var previousIdleTimerDisabled = false
     private var assertion: UInt32?
-    private let readIdleTimer: () -> Bool
-    private let writeIdleTimer: (Bool) -> Void
-    private let acquire: () -> UInt32?
-    private let release: (UInt32) -> Void
+    private let readIdleTimer: @MainActor () -> Bool
+    private let writeIdleTimer: @MainActor (Bool) -> Void
+    private let acquire: @MainActor () -> UInt32?
+    private let release: @MainActor (UInt32) -> Void
 
-    init(readIdleTimer: @escaping () -> Bool = { UIApplication.shared.isIdleTimerDisabled },
-         writeIdleTimer: @escaping (Bool) -> Void = { UIApplication.shared.isIdleTimerDisabled = $0 },
-         acquire: @escaping () -> UInt32? = { DisplaySleepAssertion.acquire() },
-         release: @escaping (UInt32) -> Void = { DisplaySleepAssertion.release($0) }) {
+    init(readIdleTimer: @escaping @MainActor () -> Bool = { UIApplication.shared.isIdleTimerDisabled },
+         writeIdleTimer: @escaping @MainActor (Bool) -> Void = { UIApplication.shared.isIdleTimerDisabled = $0 },
+         acquire: @escaping @MainActor () -> UInt32? = { DisplaySleepAssertion.acquire() },
+         release: @escaping @MainActor (UInt32) -> Void = { DisplaySleepAssertion.release($0) }) {
         self.readIdleTimer = readIdleTimer
         self.writeIdleTimer = writeIdleTimer
         self.acquire = acquire
