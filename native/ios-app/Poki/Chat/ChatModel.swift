@@ -2298,8 +2298,10 @@ final class ChatModel {
     /// The owner's answer to the card, or nil when it ran out or the task stopped.
     func answerContext(_ approved: Bool?) {
         guard let waiting = contextAnswer else { return }
+        let askID = contextAsk?.id.uuidString
         contextAnswer = nil
         contextAsk = nil
+        if let askID { app.chatContextApprovalEnded(id: askID, approved: approved) }
         waiting.resume(returning: approved)
     }
 
@@ -2326,6 +2328,9 @@ final class ChatModel {
                 setNote(.approval(note))
                 let ask = ContextAsk(expires: Date().addingTimeInterval(120))
                 Haptics.received()
+                app.chatContextApprovalAsked(id: ask.id.uuidString, summary: text, expires: ask.expires) { [weak self] allowed in
+                    self?.answerContext(allowed)
+                }
                 approved = await withCheckedContinuation { (waiting: CheckedContinuation<Bool?, Never>) in
                     contextAnswer = waiting
                     contextAsk = ask

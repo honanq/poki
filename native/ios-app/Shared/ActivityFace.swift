@@ -229,7 +229,9 @@ extension PokiState {
         if headline == "Waiting for Split View" { return String(activity: "Waiting for Split View") }
         if let words = taskWords { return words }
         if let to = plan?.to?.nonBlank { return String(activity: "Poki’s messaging \(to)") }
-        return ActivityWords.statusLines.contains(headline) ? ActivityWords.local(headline) : nil
+        if ActivityWords.statusLines.contains(headline) { return ActivityWords.local(headline) }
+        if let step = headline.nonBlank { return ActivityWords.label(step) }
+        return nil
     }
 
     /// The task's own words: the plan's step under way, else the task's name.
@@ -244,9 +246,12 @@ extension PokiState {
         return plan.steps[number - 1].nonBlank
     }
 
-    /// The compact island's right side while Poki works (`ActivityFace.workingTrailing`): the app's
-    /// icon, or the run's time where the app is not known.
+    /// The compact island's right side while Poki works (`ActivityFace.workingTrailing`): the plan
+    /// step fraction ("2/5") when a plan is active, else the app's icon or elapsed time.
     private func workingCompact(app: String?) -> ActivityFace.Compact {
+        if let plan, plan.total > 0, let current = planNumber {
+            return .text("\(current)/\(plan.total)", .accent)
+        }
         if ActivityFace.workingTrailing == .icon, let app { return .app(app, since: since) }
         if let since { return .elapsed(since) }
         return .symbol("hand.tap.fill", .accent)
@@ -296,23 +301,52 @@ extension PokiState {
         case .working, .deciding:
             let inApp = app.flatMap { $0.isEmpty || $0 == "unknown" ? nil : $0 }
             let name = AppName.display(inApp) ?? (voice != nil ? String(activity: "Voice") : nil)
+            let progressText: String? = {
+                if let plan, plan.total > 0, let current = planNumber { return "\(current)/\(plan.total)" }
+                return nil
+            }()
+            let kicker: String? = {
+                switch (name, progressText) {
+                case (let app?, let prog?): return "\(app) · \(prog)"
+                case (let app?, nil): return app
+                case (nil, let prog?): return prog
+                case (nil, nil): return nil
+                }
+            }()
+            let stepDetail: String? = {
+                guard taskWords != nil, let raw = headline.nonBlank, !ActivityWords.statusLines.contains(raw) else { return nil }
+                let translated = ActivityWords.label(raw)
+                return translated == doing ? nil : translated
+            }()
             return ActivityFace(
                 symbol: voice != nil ? "waveform" : "hand.tap.fill",
                 bear: .phone, size: .working,
-                kicker: name,
+                kicker: kicker,
                 meta: since.map { ActivityFace.Meta.elapsed($0) } ?? ActivityFace.Meta.none,
                 content: doing ?? StatusWord.running.text,
-                bottom: .progress(line: name != nil || plan != nil, stop: true),
+                subtitle: stepDetail,
+                bottom: .progress(line: name != nil || plan != nil || stepCount > 0, stop: true),
                 thumbnail: hasThumbnail ? .large : .none,
                 compact: workingCompact(app: inApp))
         case .approval:
             guard let approval else { return quietFace }
             let question = approval.question
+            let detail: String? = {
+                let appName = AppName.display(approval.app) ?? approval.app.nonBlank
+                let summary = approval.summary.nonBlank
+                switch (appName, summary) {
+                case (let app?, let text?) where !text.contains(app): return "\(app) · \(text)"
+                case (_, let text?): return text
+                case (let app?, nil): return app
+                case (nil, nil): return nil
+                }
+            }()
             return ActivityFace(
                 symbol: "hand.raised.fill",
                 bear: .needs, size: .asking,
                 meta: .countdown(approval.expires),
                 content: question,
+                subtitle: detail,
                 bottom: .approval(id: approval.id),
                 offersStopAsking: approval.offersStopAsking,
                 thumbnail: hasThumbnail ? .small : .none,

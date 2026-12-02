@@ -255,6 +255,13 @@ final class ActivityController {
         send(alert: nil, critical: true)
     }
 
+    /// Forces an immediate ActivityKit state refresh when returning to the background on iOS 17 so
+    /// SpringBoard replaces any stale or loading Dynamic Island compact snapshot right away.
+    func refreshPresentation() {
+        guard activity != nil, !state.isQuiet else { return }
+        send(alert: nil, critical: true)
+    }
+
     func update(_ change: (inout PokiState) -> Void) {
         let old = state
         change(&state)
@@ -369,7 +376,8 @@ final class ActivityController {
         }
         // Approval: always pops up and lights the screen.
         if let approval = state.approval, approval.id != old.approval?.id {
-            alert = critical(approval.question, "")
+            alert = critical(approval.question, approval.summary)
+            attention = (approval.question, approval.summary)
         }
         if state.approval == nil, let was = old.approval, state.phase != .stopped {
             state.decision = nil

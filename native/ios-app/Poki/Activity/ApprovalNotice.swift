@@ -42,6 +42,9 @@ enum ApprovalNotice {
         let content = UNMutableNotificationContent()
         // The one question, as on the card: from the rules' kind, never the agent's words.
         content.title = approval.question
+        if !approval.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            content.body = String(approval.summary.prefix(160))
+        }
         content.categoryIdentifier = approval.offersStopAsking ? optionalCategory : category
         content.userInfo = ["approval": approval.id]
         content.sound = .default
@@ -149,9 +152,10 @@ enum AttentionNotice {
 /// system, so it comes while Poki is in the background too.
 enum QuestionNotice {
     static let id = "poki-question"
+    static let immediateID = "poki-question-now"
     static let after: TimeInterval = 600
 
-    @MainActor static func schedule(text: String) {
+    @MainActor static func schedule(text: String, immediate: Bool = false) {
         let content = UNMutableNotificationContent()
         content.title = StatusWord.needsAnswer.text
         content.body = String(text.prefix(160))
@@ -161,11 +165,15 @@ enum QuestionNotice {
         center.removePendingNotificationRequests(withIdentifiers: [id])
         center.add(UNNotificationRequest(identifier: id, content: content,
                                          trigger: UNTimeIntervalNotificationTrigger(timeInterval: after, repeats: false)))
+        if immediate {
+            center.removeDeliveredNotifications(withIdentifiers: [immediateID])
+            center.add(UNNotificationRequest(identifier: immediateID, content: content, trigger: nil))
+        }
     }
 
     @MainActor static func cancel() {
         let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [id])
-        center.removeDeliveredNotifications(withIdentifiers: [id])
+        center.removePendingNotificationRequests(withIdentifiers: [id, immediateID])
+        center.removeDeliveredNotifications(withIdentifiers: [id, immediateID])
     }
 }

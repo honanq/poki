@@ -48,7 +48,8 @@ struct PokiLiveActivity: Widget {
             .widgetURL(face.link)
             // Always Poki's blue; the system draws the outline only over a dark background, at its own width.
             .keylineTint(ActivityTheme.current.outline)
-            // No margins: the bear stands on the island's own edge, and the views keep their distances.
+            // No margins on iOS 18+: on iOS 17 zeroing compact margins or keeping TapShield/custom transitions
+            // causes SpringBoard to stall compact snapshot materialization with a loading spinner after leaving Poki.
             .contentMargins(.all, 0, for: .expanded)
             .contentMargins(.all, 0, for: .compactLeading)
             .contentMargins(.all, 0, for: .minimal)

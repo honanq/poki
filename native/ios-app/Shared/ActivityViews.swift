@@ -325,7 +325,10 @@ struct IslandBottom: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Kicker(face: face, palette: palette).frame(height: 16).padding(.top, 1)
                     Title(face: face, palette: palette).padding(.top, 2)
-                    if line { RunLine(palette: palette).padding(.top, 11) }
+                    if face.subtitle != nil {
+                        Subtitle(face: face, palette: palette, most: 1).padding(.top, 2)
+                    }
+                    if line { RunLine(palette: palette).padding(.top, face.subtitle == nil ? 11 : 7) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if stop || face.endsTalk {
@@ -378,20 +381,36 @@ struct CompactLeading: View {
                 NarrowBear(bear: face.bear)
             } else {
                 ZStack {
-                    Image(face.bear.compactImage).resizable().interpolation(.high)
-                        .frame(width: side, height: side)
-                        .overlay(alignment: .bottom) { Rim(colour: .black.opacity(0.45), height: 6) }
-                        .offset(x: origin.x, y: origin.y)
-                        .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight, alignment: .topLeading)
-                        .id(face.bear)
-                        .transition(.opacity)
+                    if #available(iOS 18, *) {
+                        Image(face.bear.compactImage).resizable().interpolation(.high)
+                            .frame(width: side, height: side)
+                            .overlay(alignment: .bottom) { Rim(colour: .black.opacity(0.45), height: 6) }
+                            .offset(x: origin.x, y: origin.y)
+                            .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight, alignment: .topLeading)
+                            .id(face.bear)
+                            .transition(.opacity)
+                    } else {
+                        // On iOS 17 avoid dynamic `.id`/`.transition`/`.animation` inside compact slots,
+                        // which can stall SpringBoard's Dynamic Island view materialization and leave
+                        // a system loading spinner overlaid on top of the compact capsule.
+                        Image(face.bear.compactImage).resizable().interpolation(.high)
+                            .frame(width: side, height: side)
+                            .overlay(alignment: .bottom) { Rim(colour: .black.opacity(0.45), height: 6) }
+                            .offset(x: origin.x, y: origin.y)
+                            .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight, alignment: .topLeading)
+                    }
                 }
                 .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight)
                 .clipped()
             }
         }
-        .animation(dimmed ? nil : ActivityMotion.pose, value: face.bear)
+        .animation(disableCompactAnimation ? nil : ActivityMotion.pose, value: face.bear)
         .accessibilityHidden(true)
+    }
+
+    private var disableCompactAnimation: Bool {
+        if #available(iOS 18, *) { return dimmed }
+        return true
     }
 }
 
@@ -406,7 +425,12 @@ struct CompactTrailing: View {
             if narrow { self.narrow(palette) } else { wide(palette) }
         }
         .environment(\.colorScheme, .dark)
-        .animation(dimmed ? nil : ActivityMotion.step, value: face.compact)
+        .animation(disableCompactAnimation ? nil : ActivityMotion.step, value: face.compact)
+    }
+
+    private var disableCompactAnimation: Bool {
+        if #available(iOS 18, *) { return dimmed }
+        return true
     }
 
     /// Short of room: the app's icon, a time, a short count or a symbol, inside a circle 28 points
@@ -445,9 +469,11 @@ struct CompactTrailing: View {
     private func wide(_ palette: ActivityPalette) -> some View {
         ZStack {
             switch face.compact {
-            case .app(let app, _):
+            case .app(let app, let since):
                 if let icon = AppIconFile.image(app) {
                     AppIcon(image: icon, side: ActivityMetrics.compactIcon).padding(.trailing, 3)
+                } else if let since {
+                    RunTime(since: since, font: theme.compact.monospacedDigit(), colour: palette.text, width: 42)
                 } else {
                     DefaultAppIcon(size: ActivityMetrics.compactIcon).padding(.trailing, 3)
                 }
@@ -524,23 +550,31 @@ struct MinimalView: View {
         let inset = ActivityMetrics.compactClip
         let origin = face.bear.circleOrigin
         let circle = ActivityMetrics.compactHeight
+        let disableAnimation: Bool = { if #available(iOS 18, *) { return dimmed } else { return true } }()
         LimitedWidth { narrow in
             if narrow {
                 NarrowBear(bear: face.bear)
             } else {
                 ZStack {
-                    Image(face.bear.smallImage).resizable().interpolation(.high)
-                        .frame(width: side, height: side)
-                        .offset(x: inset + origin.x, y: inset + origin.y)
-                        .frame(width: circle, height: circle, alignment: .topLeading)
-                        .id(face.bear)
-                        .transition(.opacity)
+                    if #available(iOS 18, *) {
+                        Image(face.bear.smallImage).resizable().interpolation(.high)
+                            .frame(width: side, height: side)
+                            .offset(x: inset + origin.x, y: inset + origin.y)
+                            .frame(width: circle, height: circle, alignment: .topLeading)
+                            .id(face.bear)
+                            .transition(.opacity)
+                    } else {
+                        Image(face.bear.smallImage).resizable().interpolation(.high)
+                            .frame(width: side, height: side)
+                            .offset(x: inset + origin.x, y: inset + origin.y)
+                            .frame(width: circle, height: circle, alignment: .topLeading)
+                    }
                 }
                 .frame(width: circle, height: circle)
                 .clipShape(.circle)
             }
         }
-        .animation(dimmed ? nil : ActivityMotion.pose, value: face.bear)
+        .animation(disableAnimation ? nil : ActivityMotion.pose, value: face.bear)
         .accessibilityHidden(true)
     }
 }

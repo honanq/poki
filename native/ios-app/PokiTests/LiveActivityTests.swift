@@ -308,24 +308,29 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(controller.state.app, "WeChat")
     }
 
-    /// No presentation of the Live Activity counts a run's steps: an agent changes its count as it
-    /// goes, so "2/5", "Step 8" and "12 steps" read as broken promises. The line over the title names
-    /// the app, the compact island shows the app or the time, the line under the title has no
-    /// segments, and a finished run says how long, with or without a plan.
-    func testNoPresentationCountsTheRunsSteps() {
+    /// Live Activity displays active plan progress ("2/5") and the current step label so the owner
+    /// can judge execution progress directly from the Dynamic Island without reopening the chat.
+    func testWorkingFaceShowsPlanProgressAndCurrentStep() {
         let start = Date(timeIntervalSince1970: 1_000_000)
         var state = PokiState(phase: .working, headline: "Tap “Send”", thumbnailVersion: 0)
         state.app = "Messages"
         state.since = start
         state.stepCount = 7
         state.plan = .init(steps: ["Open Messages", "Open the chat", "Write it", "Check it", "Send it"], current: 2)
-        for plan in [state.plan, nil] {
-            state.plan = plan
-            let face = state.face
-            XCTAssertEqual(face.kicker, "Messages")
-            XCTAssertEqual(face.compact, ActivityFace.workingTrailing == .icon ? .app("Messages", since: start) : .elapsed(start))
-            XCTAssertEqual(face.bottom, .progress(line: true, stop: true))
-        }
+
+        let planned = state.face
+        XCTAssertEqual(planned.kicker, "Messages · 2/5")
+        XCTAssertEqual(planned.compact, .text("2/5", .accent))
+        XCTAssertEqual(planned.content, "Open the chat")
+        XCTAssertEqual(planned.subtitle, ActivityWords.label("Tap “Send”"))
+        XCTAssertEqual(planned.bottom, .progress(line: true, stop: true))
+
+        state.plan = nil
+        let unplanned = state.face
+        XCTAssertEqual(unplanned.kicker, "Messages")
+        XCTAssertEqual(unplanned.compact, ActivityFace.workingTrailing == .icon ? .app("Messages", since: start) : .elapsed(start))
+        XCTAssertEqual(unplanned.content, ActivityWords.label("Tap “Send”"))
+        XCTAssertEqual(unplanned.bottom, .progress(line: true, stop: true))
 
         state.phase = .done
         state.endedAt = start.addingTimeInterval(84)

@@ -168,6 +168,7 @@ struct PendingApproval: Codable, Hashable {
         if reason.hasPrefix("a call") { return String(activity: "Allow a call?") }
         if reason.hasPrefix("typing into a password") { return String(activity: "Allow typing a password?") }
         if reason.hasPrefix("input in") { return String(activity: "Allow a step in a protected app?") }
+        if reason.hasPrefix("screen_history") { return AppLocalization.text(LocalizedStringResource("Share This From Screen History?")) }
         return String(activity: "Allow this step?")
     }
 }

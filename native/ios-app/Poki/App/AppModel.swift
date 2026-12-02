@@ -1060,6 +1060,9 @@ final class AppModel {
         InProcessWDA.gate.withLock { $0.inFront = false }
         // The idle time counts from here: Poki in front was not idle (it stands by only away from it).
         if sessionOn { lastAgentActivity = max(lastAgentActivity, Date()) }
+        // Push an immediate refresh when leaving Poki while a Live Activity is active so iOS 17
+        // SpringBoard re-materializes the compact island cleanly instead of leaving a loading spinner.
+        if activity.isRunning { activity.refreshPresentation() }
         sessionOn || HistoryCapture.isEnabled ? loopback.resume(every: 6) : loopback.pause()
         if pairingUnderWay { log.add("pairing", "Poki in the background while pairing; keep-alive \(pairingKeepAlive.isOn ? "playing" : "off")") }
     }
@@ -2400,7 +2403,17 @@ final class AppModel {
             }
             if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
         } else {
-            activity.update { $0.plan = nil }
+            // Even before sessionOn finishes turning on (e.g. jailbreak chat task starting while
+            // Poki is in the foreground), start the Live Activity now because iOS forbids starting
+            // it once the automation jumps into another app.
+            activity.update { state in
+                state.plan = nil
+                guard state.approval == nil, state.handoff == nil, state.question == nil, state.phase == .idle || state.phase.isRunOutcome else { return }
+                state.phase = .working
+                state.headline = "Thinking"
+                state.since = Date()
+            }
+            if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
         }
     }
 
@@ -2415,13 +2428,58 @@ final class AppModel {
     }
 
     /// The chat's model asked the owner something (ask_user) and waits: the Live Activity says so until
-    /// the answer comes, and one notification reminds the owner after ten minutes, never more.
+    /// the answer comes, and a notification banner alerts immediately when away from Poki.
     func chatQuestionAsked(id: String, text: String) {
+        if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
         activity.update { state in
             state.question = .init(id: id, text: String(text.prefix(160)), since: Date())
             state.phase = .question
         }
-        QuestionNotice.schedule(text: text)
+        QuestionNotice.schedule(text: text, immediate: !inFront)
+    }
+
+    /// Context share confirmation from Screen History (`personal_context`): surface it on the Live
+    /// Activity and notification banner as well, so the owner can allow/deny from the Dynamic Island
+    /// without having to switch back into the chat first.
+    private var contextApprovalHandler: ((Bool) -> Void)?
+    private var activeContextApprovalID: String?
+
+    func chatContextApprovalAsked(id: String, summary: String, expires: Date, decide: @escaping (Bool) -> Void) {
+        let approval = PendingApproval(
+            id: id,
+            app: AppLocalization.text(LocalizedStringResource("Screen History")),
+            summary: String(summary.prefix(160)),
+            reason: "screen_history",
+            expires: expires,
+            stopsWhenOff: false
+        )
+        activeContextApprovalID = id
+        contextApprovalHandler = decide
+        cancelLiveActivityReturn()
+        if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
+        let caller = currentCaller
+        activity.update {
+            $0.phase = .approval
+            $0.approval = approval
+            $0.headline = "Allow this step?"
+            $0.caller = caller
+        }
+        let delay: TimeInterval = activity.isRunning ? (ActivityController.hasDynamicIsland() ? 3 : Self.nonIslandNoticeDelay) : 0
+        ApprovalNotice.post(approval, after: delay)
+    }
+
+    func chatContextApprovalEnded(id: String, approved: Bool?) {
+        guard activeContextApprovalID == id else { return }
+        activeContextApprovalID = nil
+        contextApprovalHandler = nil
+        ApprovalNotice.clear(id)
+        activity.update { state in
+            guard state.approval?.id == id else { return }
+            state.approval = nil
+            state.decision = nil
+            state.phase = .working
+            state.headline = approved == true ? "Continuing" : "Step skipped"
+        }
     }
 
     /// The question was answered, or its task stopped: the run goes on, or ends as a stopped task does.
@@ -2568,11 +2626,19 @@ final class AppModel {
     private func askOwner(_ approval: PendingApproval) {
         approvals.append(approval)
         cancelLiveActivityReturn()
+        if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
         log.add("approval", "requested \(approval.id) in \(approval.app): \(approval.summary); Live Activity \(activity.isRunning ? "running" : "NOT running: \(activity.lastError ?? "no error")")")
         let caller = currentCaller
         activity.update { $0.phase = .approval; $0.approval = approval; $0.headline = "Allow this step?"; $0.caller = caller }
         if activity.isRunning {
-            let delay = ActivityController.hasDynamicIsland() ? ApprovalNotice.islandReminderDelay : Self.nonIslandNoticeDelay
+            let delay: TimeInterval
+            if #available(iOS 18, *) {
+                delay = ActivityController.hasDynamicIsland() ? ApprovalNotice.islandReminderDelay : Self.nonIslandNoticeDelay
+            } else {
+                // On iOS 17 Dynamic Island alerts may collapse quickly or stay compact in some apps;
+                // post the actionable notification promptly so Allow / Don't Allow is always reachable.
+                delay = ActivityController.hasDynamicIsland() ? 3 : Self.nonIslandNoticeDelay
+            }
             ApprovalNotice.post(approval, after: delay)
             log.add("approval", "asked on the Live Activity with fallback notification after \(Int(delay)) s")
         } else {
@@ -2685,6 +2751,21 @@ final class AppModel {
         // Don’t Ask Again is the owner's word about all later steps too, so it counts for a card whose
         // approval has already ended.
         if decision.stopAsking { turnApprovalsOff() }
+        // Handle Screen History context-share approvals answered from the Live Activity or notification.
+        if activeContextApprovalID == decision.approvalID, let handler = contextApprovalHandler {
+            ApprovalNotice.clear(decision.approvalID)
+            lastApprovalAnswered = Date()
+            activity.update { state in
+                guard state.approval?.id == decision.approvalID else { return }
+                state.phase = .deciding
+                state.decision = decision.approved
+            }
+            if decision.waitForIslandCollapse, ActivityController.hasDynamicIsland() {
+                try? await Task.sleep(for: .seconds(Self.islandCollapse))
+            }
+            handler(decision.approved)
+            return
+        }
         // A tap on an approval that already ended (answered in the app, or timed out) does nothing.
         guard approvals.contains(where: { $0.id == decision.approvalID }) else { return }
         guard activity.state.phase != .deciding || activity.state.approval?.id != decision.approvalID else { return }
