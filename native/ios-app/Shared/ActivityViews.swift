@@ -154,8 +154,7 @@ struct LockScreenCard: View {
         let skin = CardSkin.skin(dark: outside ?? (scheme == .dark || dimmed))
         let palette = theme.lock(on: skin)
         ZStack(alignment: .bottomLeading) {
-            RisingBear(bear: face.bear, side: sizes.lockBear, rim: 26, colour: palette.rim)
-                .modifier(BearTilt(degrees: face.bearTilt))
+            RisingBear(face: face, side: sizes.lockBear, rim: 26, colour: palette.rim)
                 .padding(.leading, sizes.lockBearInset)
             words(palette)
                 .padding(.leading, sizes.lockLeft).padding(.trailing, 18)
@@ -295,8 +294,7 @@ struct IslandBottom: View {
             // Taller than this region in the two low states: the ears reach up beside the camera.
             // The bear stands on the system's line: moved in from the left edge by as much as iOS
             // cuts away, so its cheek is whole, and shaded where the line cuts it below.
-            RisingBear(bear: face.bear, side: sizes.islandBear, rim: 22, lift: ActivityMetrics.islandClip, colour: palette.rim)
-                .modifier(BearTilt(degrees: face.bearTilt))
+            RisingBear(face: face, side: sizes.islandBear, rim: 22, lift: ActivityMetrics.islandClip, colour: palette.rim)
                 .frame(width: sizes.islandBear, height: height, alignment: .bottom)
                 .padding(.leading, ActivityMetrics.islandClip)
             words(palette)
@@ -386,10 +384,8 @@ struct CompactLeading: View {
             if narrow {
                 NarrowBear(face: face)
             } else {
-                Image(face.bear.compactImage).resizable().interpolation(.high)
-                    .frame(width: side, height: side)
+                ActivityFocusArt(face: face, size: .compact, side: side)
                     .overlay(alignment: .bottom) { Rim(colour: .black.opacity(0.45), height: 6) }
-                    .modifier(BearTilt(degrees: face.bearTilt))
                     .offset(x: origin.x, y: origin.y)
                     .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight, alignment: .topLeading)
                     .clipped()
@@ -523,9 +519,7 @@ private struct NarrowBear: View {
         let side = ActivityMetrics.circleBear
         let origin = face.bear.circleOrigin
         let circle = ActivityMetrics.narrowCircle
-        Image(face.bear.smallImage).resizable().interpolation(.high)
-            .frame(width: side, height: side)
-            .modifier(BearTilt(degrees: face.bearTilt))
+        ActivityFocusArt(face: face, size: .small, side: side)
             .offset(x: origin.x, y: origin.y)
             .frame(width: circle, height: circle, alignment: .topLeading)
             .clipShape(.circle)
@@ -545,9 +539,7 @@ struct MinimalView: View {
             if narrow {
                 NarrowBear(face: face)
             } else {
-                Image(face.bear.smallImage).resizable().interpolation(.high)
-                    .frame(width: side, height: side)
-                    .modifier(BearTilt(degrees: face.bearTilt))
+                ActivityFocusArt(face: face, size: .small, side: side)
                     .offset(x: inset + origin.x, y: inset + origin.y)
                     .frame(width: circle, height: circle, alignment: .topLeading)
                     .clipShape(.circle)
@@ -559,25 +551,62 @@ struct MinimalView: View {
 
 // MARK: Pieces
 
-/// Animate a stable leaf between system snapshots. Recreating the compact slot can stall iOS 17.
-private struct BearTilt: ViewModifier {
-    var degrees: Double
+private struct ActivityFocusArt: View {
+    enum Size: String { case large = "", compact = "Compact", small = "Small" }
+    let face: ActivityFace
+    let size: Size
+    let side: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isLuminanceReduced) private var dimmed
 
-    func body(content: Content) -> some View {
-        let still = reduceMotion || dimmed
-        return content
-            .rotationEffect(.degrees(still ? 0 : degrees))
-            .animation(still ? nil : ActivityMotion.pose, value: degrees)
-            .transaction { if still { $0.animation = nil; $0.disablesAnimations = true } }
+    var body: some View {
+        let name = face.bear.image + size.rawValue
+        if !reduceMotion, !dimmed, let beat = face.focusBeat {
+            if size == .large {
+                reading(beat, time: nil)
+            } else {
+                // Only a host that plays local keyframes shows a continuous loop. An archived
+                // snapshot gets open eyes; no timer, push or Activity.update is needed to draw it.
+                Image(name).resizable().interpolation(.high).frame(width: side, height: side)
+                    .keyframeAnimator(initialValue: 0.0, repeating: true) { _, time in
+                        reading(beat, time: time)
+                    } keyframes: { _ in
+                        LinearKeyframe(FocusBeat.duration, duration: FocusBeat.duration)
+                    }
+            }
+        } else {
+            Image(name).resizable().interpolation(.high).frame(width: side, height: side)
+        }
+    }
+
+    private func reading(_ beat: Double, time: Double?) -> some View {
+        let sample = time.map { FocusBeat.sample(at: $0) }
+        return ReceiptEyes(suffix: size.rawValue, side: side, beat: beat, loopClosure: sample?.closure ?? 0,
+                           loopGaze: sample?.gaze)
+            .animation(.linear(duration: FocusBeat.end), value: beat)
+    }
+}
+
+/// Interpolate one real snapshot change through a blink. At either resting endpoint the lids are open.
+private struct ReceiptEyes: View, Animatable {
+    let suffix: String
+    let side: CGFloat
+    var beat: Double
+    let loopClosure: Double
+    let loopGaze: Double?
+    var animatableData: Double { get { beat } set { beat = newValue } }
+    var body: some View {
+        WorkingBearArtwork(open: "ActivityBear-phone" + suffix, lids: "FocusBearLids" + suffix,
+                           glancing: "FocusBearGlance" + suffix, side: side,
+                           closure: loopGaze == nil ? FocusBeat.blink(beat * FocusBeat.end) : loopClosure,
+                           gaze: min(1, (loopGaze ?? 0) + (loopGaze == nil ? 0.45 : 0.20) * beat))
     }
 }
 
 /// The bear in a corner: the whole square picture, its lower edge on the surface's, darkening
 /// towards that edge as if it came up from inside. A new state changes the pose where the bear stands.
 private struct RisingBear: View {
-    var bear: ActivityBear
+    var face: ActivityFace
     var side: CGFloat
     var rim: CGFloat
     /// How far above the bottom edge the bear stands: where the surface's clip cuts the card.
@@ -585,16 +614,15 @@ private struct RisingBear: View {
     var colour: Color
     var body: some View {
         ZStack {
-            Image(bear.image).resizable().interpolation(.high)
-                .frame(width: side, height: side)
-                .id(bear)
+            ActivityFocusArt(face: face, size: .large, side: side)
+                .id(face.bear)
                 .transition(.opacity)
         }
         // The shade covers the bear alone: over a gradient a whole strip would show as a rectangle
         // beside it. While one pose fades into the next, it follows the next one's outline.
         .overlay(alignment: .bottom) {
             Rim(colour: colour, height: rim)
-                .mask(alignment: .bottom) { Image(bear.image).resizable().interpolation(.high).frame(width: side, height: side) }
+                .mask(alignment: .bottom) { Image(face.bear.image).resizable().interpolation(.high).frame(width: side, height: side) }
         }
         .padding(.bottom, lift)
         .accessibilityHidden(true)

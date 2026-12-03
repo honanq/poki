@@ -18,14 +18,63 @@ struct BlinkingFace: View {
     var side: CGFloat
     var chatPace = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.coveredByDrawer) private var covered
-    /// 0 with the eyes open, 1 shut.
-    @State private var shut = 0.0
+    @Environment(\.coveredByDrawer) private var drawerCovered
+    @Environment(\.bearCovered) private var bearCovered
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(ChatModel.self) private var chat: ChatModel?
     @State private var hop = 0
 
     var body: some View {
+        let pace = FacePace(chat: chatPace, mood: mood, answering: chatPace && mood == .thinking && chat?.waitingQuestion != nil)
+        let face = pace == .waiting && mood == .thinking ? PokiMood.needsYou : mood
+        let active = scenePhase == .active && !reduceMotion && !drawerCovered && !(chatPace && bearCovered)
+        let canHop = active && (pace == .setup || pace == .chat)
+        Group {
+            if active {
+                // Separate state storage: a cancelled blink cannot write into the next face.
+                MovingEyes(mood: face, side: side, pace: pace).id(mood).id(pace)
+            } else if let cutout = PokiMood.cutout(face, small: true) {
+                Image(uiImage: cutout).resizable().interpolation(.high)
+            }
+        }
+        .frame(width: side, height: side)
+        .animation(nil, value: face)
+        .keyframeAnimator(initialValue: 1.0, trigger: hop) { content, scale in
+            content.scaleEffect(canHop ? scale : 1, anchor: .bottom)
+        } keyframes: { _ in
+            CubicKeyframe(chatPace ? 0.94 : 0.9, duration: chatPace ? 0.06 : 0.09)
+            SpringKeyframe(1.0, duration: chatPace ? 0.18 : 0.4,
+                           spring: .bouncy(duration: chatPace ? 0.18 : 0.4, extraBounce: chatPace ? 0.08 : 0.2))
+        }
+        .onChange(of: mood) { if canHop { hop += 1 } }
+        .accessibilityHidden(true)
+    }
+}
+
+enum FacePace: Hashable {
+    case setup, chat, working, waiting
+
+    init(chat: Bool, mood: PokiMood, answering: Bool) {
+        if !chat { self = .setup }
+        else if mood == .onYourPhone { self = .working }
+        else if mood == .needsYou || mood == .yourTurn || (mood == .thinking && answering) { self = .waiting }
+        else { self = .chat }
+    }
+}
+
+private struct MovingEyes: View {
+    let mood: PokiMood
+    let side: CGFloat
+    let pace: FacePace
+    @State private var shut = 0.0
+    @State private var gaze = 0.0
+
+    var body: some View {
         ZStack(alignment: .topLeading) {
-            if let eyes = BearEyes.table[mood], !reduceMotion, let lids = BearEyes.lids(mood), let face = PokiMood.cutout(mood, small: true) {
+            if pace == .working {
+                WorkingBearArtwork(open: "PokiBearCutSmall-on-your-phone", lids: "FocusBearLids",
+                                   glancing: "FocusBearGlance", side: side, closure: shut, gaze: gaze)
+            } else if let eyes = BearEyes.table[mood], let lids = BearEyes.lids(mood), let face = PokiMood.cutout(mood, small: true) {
                 Image(uiImage: lids).resizable().interpolation(.high)
                 ForEach(eyes.indices, id: \.self) { i in
                     let eye = eyes[i]
@@ -43,36 +92,76 @@ struct BlinkingFace: View {
             }
         }
         .frame(width: side, height: side)
-        // A new face is just there: no animation around it may fade it in late.
-        .animation(nil, value: mood)
-        .keyframeAnimator(initialValue: 1.0, trigger: hop) { content, scale in
-            content.scaleEffect(reduceMotion ? 1 : scale, anchor: .bottom)
-        } keyframes: { _ in
-            CubicKeyframe(chatPace ? 0.94 : 0.9, duration: chatPace ? 0.06 : 0.09)
-            SpringKeyframe(1.0, duration: chatPace ? 0.18 : 0.4,
-                           spring: .bouncy(duration: chatPace ? 0.18 : 0.4, extraBounce: chatPace ? 0.08 : 0.2))
-        }
-        .onChange(of: mood) { if !reduceMotion && !covered { hop += 1 } }
-        .task(id: reduceMotion || covered) { await blink() }
-        .accessibilityHidden(true)
+        .task { await animateEyes() }
     }
 
-    /// The portrait in chat blinks a little more often; the setup illustration keeps its idle pace.
-    private func blink() async {
-        defer { shut = 0 }
-        guard !reduceMotion, !covered else { return }
+    @MainActor private func animateEyes() async {
+        guard !Task.isCancelled, BearEyes.table[mood] != nil else { return }
+        withAnimation(nil) { shut = 0; gaze = 0 }
+        do {
+            switch pace {
+            case .working, .waiting: try await playFocus()
+            case .chat, .setup: try await idleBlink()
+            }
+        } catch { /* The face disappeared or was replaced. */ }
+    }
+
+    @MainActor private func playFocus() async throws {
+        let clock = ContinuousClock()
+        var start = clock.now
+        let beats = pace == .waiting ? ChatEyes.attend : ChatEyes.read
+        repeat {
+            for beat in beats {
+                let deadline = start + .milliseconds(beat.at)
+                try await clock.sleep(until: deadline, tolerance: .milliseconds(1))
+                try Task.checkCancellation()
+                let remaining = clock.now.duration(to: deadline + .milliseconds(beat.span)) / .seconds(1)
+                // Cubic smoothstep, as in the motion study. Never stretch a late event into the next one.
+                let curve: Animation? = remaining > 0 ? .timingCurve(1.0 / 3, 0, 2.0 / 3, 1, duration: remaining) : nil
+                withAnimation(curve) {
+                    switch beat.target {
+                    case .lid(let value): shut = value
+                    case .gaze(let value): gaze = value
+                    }
+                }
+            }
+            // Don't replay missed cycles after a long stall on the main thread.
+            start = max(start + ChatEyes.period, clock.now)
+        } while pace == .working
+    }
+
+    @MainActor private func idleBlink() async throws {
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(Double.random(in: chatPace ? 2.2...4.4 : 2.5...5.5)))
+            try await Task.sleep(for: .seconds(Double.random(in: pace == .chat ? 2.2...4.4 : 2.5...5.5)))
             for _ in 0..<(Int.random(in: 0..<4) == 0 ? 2 : 1) {
-                guard !Task.isCancelled else { return }
+                try Task.checkCancellation()
                 withAnimation(.easeIn(duration: 0.07)) { shut = 1 }
-                try? await Task.sleep(for: .milliseconds(90))
-                guard !Task.isCancelled else { return }
+                try await Task.sleep(for: .milliseconds(90))
+                try Task.checkCancellation()
                 withAnimation(.easeOut(duration: 0.13)) { shut = 0 }
-                try? await Task.sleep(for: .milliseconds(200))
+                try await Task.sleep(for: .milliseconds(200))
             }
         }
     }
+}
+
+enum ChatEyes {
+    enum Target: Equatable { case lid(Double), gaze(Double) }
+    typealias Beat = (at: Int, span: Int, target: Target)
+    static let period = Duration.seconds(FocusBeat.duration)
+
+    private static func blink(at start: Int) -> [Beat] {
+        [(start, Int((FocusBeat.close * 1000).rounded()), .lid(1)),
+         (start + Int((FocusBeat.heldUntil * 1000).rounded()), Int(((FocusBeat.end - FocusBeat.heldUntil) * 1000).rounded()), .lid(0))]
+    }
+
+    static let attend = blink(at: 60)
+    // The chat wakes only for a gaze change or a lid transition, never to redraw a fixation.
+    static let read: [Beat] = {
+        let glances: [Beat] = FocusBeat.glances.map { (Int(($0.at * 1000).rounded()), Int(($0.span * 1000).rounded()), .gaze($0.target)) }
+        let lids = FocusBeat.starts.flatMap { blink(at: Int(($0 * 1000).rounded())) }
+        return (glances + lids).sorted { $0.at < $1.at }
+    }()
 }
 
 /// One eye closing: squeezed toward its anchor, and over the last few frames darkened to the brown
