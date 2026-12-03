@@ -2101,8 +2101,14 @@ final class ChatModel {
                 taskApps.step(in: stepApp)
                 taskApp = taskApps.target(request: taskRequest)
             }
-            guard summary != "Look at the screen", modelPlan == nil else { return }
+            guard summary != "Look at the screen" else { return }
             let failed = delivery.hasPrefix("failed")
+            // The model reports its plan once, at the start. Without moving it here, the bubble and
+            // the Live Activity would sit on its first step for the whole run.
+            if let plan = modelPlan {
+                advanceModelPlan(plan, failed: failed)
+                return
+            }
             let waiting = delivery.contains("approval_required")
             updatePlan { steps in
                 guard let i = steps.lastIndex(where: { $0.state == .current || $0.state == .waiting }) else { return }
@@ -2160,8 +2166,28 @@ final class ChatModel {
         }
     }
 
-    private func updatePlan(_ change: (inout [PlanStep]) -> Void) {
-        if let id = planID, let i = entries.firstIndex(where: { $0.id == id }), case .plan(var steps) = entries[i].kind {
+    /// One finished action moves the model's plan on a step, and keeps the Live Activity's number in
+    /// step with the bubble it mirrors.
+    private func advanceModelPlan(_ plan: [String], failed: Bool) {
+        updatePlan { steps in
+            if let i = steps.lastIndex(where: { $0.state == .current || $0.state == .waiting }) {
+                steps[i].state = failed ? .failed : .done
+            }
+            if steps.count < plan.count { steps.append(PlanStep(plan[steps.count])) }
+        }
+        publishPlan()
+    }
+
+    /// The card counts the same steps as the chat: the step under way, from 1.
+    private func publishPlan() {
+        guard let plan = modelPlan, let id = planID,
+              let i = entries.firstIndex(where: { $0.id == id }), case .plan(let steps) = entries[i].kind,
+              !steps.isEmpty else { return }
+        let underWay = steps.lastIndex { $0.state == .current || $0.state == .waiting } ?? (steps.count - 1)
+        app.chatPlan(steps: plan, current: min(underWay + 1, plan.count), title: nil, to: nil)
+    }
+
+    private func updatePlan(_ change: (inout [PlanStep]) -> Void) {        if let id = planID, let i = entries.firstIndex(where: { $0.id == id }), case .plan(var steps) = entries[i].kind {
             change(&steps)
             entries[i].kind = .plan(steps)
             return

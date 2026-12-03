@@ -229,7 +229,11 @@ extension PokiState {
     /// The plan's step under way, from 1.
     private var planNumber: Int? {
         guard let plan, plan.total > 0 else { return nil }
-        return min(max(plan.current, 1), plan.total)
+        let reported = min(max(plan.current, 1), plan.total)
+        // A plan still on its first step after real steps have gone by is not tracking the work:
+        // the card would read "1 of 5" for the whole run. Show the work itself instead.
+        if reported == 1, max(0, stepCount - failedCount) > 2 { return nil }
+        return reported
     }
 
     /// Tool labels may quote typed text, screen contents or an arbitrary key name. Only return known words.

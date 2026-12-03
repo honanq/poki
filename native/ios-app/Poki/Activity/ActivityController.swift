@@ -334,7 +334,7 @@ final class ActivityController {
     func publishChatUpdate(_ text: String) {
         guard canShowInfo, let line = Self.previewLine(text), line != lastChatPreview else { return }
         lastChatPreview = line
-        offerChatUpdate(privatePreviewAvailable() ? line : String(activity: "Open Poki"))
+        announceChatUpdate(privatePreviewAvailable() ? line : String(activity: "Open Poki"))
         send(alert: nil, critical: false)
     }
 
@@ -369,9 +369,30 @@ final class ActivityController {
     private func offerChatUpdate(_ line: String) {
         guard isRunning else { return } // Do not replay an event after iOS starts another activity.
         state.chatPreview = line
+        // A step boundary is not a notification. Turning each one into an alert replaced the plain
+        // snapshot with an alert update, which iOS does not use to refresh the island's content, so
+        // the card stayed on the step it had when Poki went to the background.
+        notePreviewExpiry()
+        send(alert: nil, critical: false)
+    }
+
+    /// Says a step moved on the card for a while, then puts the regular line back.
+    private func notePreviewExpiry() {
+        previewExpiry?.cancel()
+        previewExpiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(14))
+            guard !Task.isCancelled, let self else { return }
+            self.state.chatPreview = nil
+            self.send(alert: nil, critical: false)
+        }
+    }
+
+    /// A newly committed assistant message: this one may pop up.
+    private func announceChatUpdate(_ line: String) {
+        guard isRunning else { return }
+        state.chatPreview = line
         infoAlerts.offer(at: uptime())
         trace("offered:chat-alert", state)
-        // Restore the regular working face after the expanded alert has gone away.
         previewExpiry?.cancel()
         let ticket = infoAlerts.ticket
         previewExpiry = Task { [weak self] in
