@@ -16,6 +16,7 @@ struct BlinkingFace: View {
     /// The square's side. Given, not measured: measured inside the flight to the top bar, the bear
     /// lagged a beat behind its circle.
     var side: CGFloat
+    var chatPace = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.coveredByDrawer) private var covered
     /// 0 with the eyes open, 1 shut.
@@ -45,26 +46,28 @@ struct BlinkingFace: View {
         // A new face is just there: no animation around it may fade it in late.
         .animation(nil, value: mood)
         .keyframeAnimator(initialValue: 1.0, trigger: hop) { content, scale in
-            content.scaleEffect(scale, anchor: .bottom)
+            content.scaleEffect(reduceMotion ? 1 : scale, anchor: .bottom)
         } keyframes: { _ in
-            CubicKeyframe(0.9, duration: 0.09)
-            SpringKeyframe(1.0, duration: 0.4, spring: .bouncy(duration: 0.4, extraBounce: 0.2))
+            CubicKeyframe(chatPace ? 0.94 : 0.9, duration: chatPace ? 0.06 : 0.09)
+            SpringKeyframe(1.0, duration: chatPace ? 0.18 : 0.4,
+                           spring: .bouncy(duration: chatPace ? 0.18 : 0.4, extraBounce: chatPace ? 0.08 : 0.2))
         }
-        .onChange(of: mood) { if !reduceMotion { hop += 1 } }
+        .onChange(of: mood) { if !reduceMotion && !covered { hop += 1 } }
         .task(id: reduceMotion || covered) { await blink() }
         .accessibilityHidden(true)
     }
 
-    /// Blinks until the view goes or the drawer opens over it: every 2.5 to 5.5 seconds, one time in
-    /// four twice in a row.
+    /// The portrait in chat blinks a little more often; the setup illustration keeps its idle pace.
     private func blink() async {
+        defer { shut = 0 }
         guard !reduceMotion, !covered else { return }
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(Double.random(in: 2.5...5.5)))
+            try? await Task.sleep(for: .seconds(Double.random(in: chatPace ? 2.2...4.4 : 2.5...5.5)))
             for _ in 0..<(Int.random(in: 0..<4) == 0 ? 2 : 1) {
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeIn(duration: 0.07)) { shut = 1 }
                 try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled else { return }
                 withAnimation(.easeOut(duration: 0.13)) { shut = 0 }
                 try? await Task.sleep(for: .milliseconds(200))
             }

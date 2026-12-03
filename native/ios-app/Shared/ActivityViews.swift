@@ -155,6 +155,7 @@ struct LockScreenCard: View {
         let palette = theme.lock(on: skin)
         ZStack(alignment: .bottomLeading) {
             RisingBear(bear: face.bear, side: sizes.lockBear, rim: 26, colour: palette.rim)
+                .modifier(BearTilt(degrees: face.bearTilt))
                 .padding(.leading, sizes.lockBearInset)
             words(palette)
                 .padding(.leading, sizes.lockLeft).padding(.trailing, 18)
@@ -295,6 +296,7 @@ struct IslandBottom: View {
             // The bear stands on the system's line: moved in from the left edge by as much as iOS
             // cuts away, so its cheek is whole, and shaded where the line cuts it below.
             RisingBear(bear: face.bear, side: sizes.islandBear, rim: 22, lift: ActivityMetrics.islandClip, colour: palette.rim)
+                .modifier(BearTilt(degrees: face.bearTilt))
                 .frame(width: sizes.islandBear, height: height, alignment: .bottom)
                 .padding(.leading, ActivityMetrics.islandClip)
             words(palette)
@@ -377,45 +379,23 @@ struct IslandBottom: View {
 /// room, the bear in a circle 28 points across.
 struct CompactLeading: View {
     var face: ActivityFace
-    @Environment(\.isLuminanceReduced) private var dimmed
     var body: some View {
         let side = ActivityMetrics.compactBear
         let origin = face.bear.compactOrigin
         LimitedWidth { narrow in
             if narrow {
-                NarrowBear(bear: face.bear)
+                NarrowBear(face: face)
             } else {
-                ZStack {
-                    if #available(iOS 18, *) {
-                        Image(face.bear.compactImage).resizable().interpolation(.high)
-                            .frame(width: side, height: side)
-                            .overlay(alignment: .bottom) { Rim(colour: .black.opacity(0.45), height: 6) }
-                            .offset(x: origin.x, y: origin.y)
-                            .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight, alignment: .topLeading)
-                            .id(face.bear)
-                            .transition(.opacity)
-                    } else {
-                        // On iOS 17 avoid dynamic `.id`/`.transition`/`.animation` inside compact slots,
-                        // which can stall SpringBoard's Dynamic Island view materialization and leave
-                        // a system loading spinner overlaid on top of the compact capsule.
-                        Image(face.bear.compactImage).resizable().interpolation(.high)
-                            .frame(width: side, height: side)
-                            .overlay(alignment: .bottom) { Rim(colour: .black.opacity(0.45), height: 6) }
-                            .offset(x: origin.x, y: origin.y)
-                            .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight, alignment: .topLeading)
-                    }
-                }
-                .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight)
-                .clipped()
+                Image(face.bear.compactImage).resizable().interpolation(.high)
+                    .frame(width: side, height: side)
+                    .overlay(alignment: .bottom) { Rim(colour: .black.opacity(0.45), height: 6) }
+                    .modifier(BearTilt(degrees: face.bearTilt))
+                    .offset(x: origin.x, y: origin.y)
+                    .frame(width: ActivityMetrics.compactBlock, height: ActivityMetrics.compactHeight, alignment: .topLeading)
+                    .clipped()
             }
         }
-        .animation(disableCompactAnimation ? nil : ActivityMotion.pose, value: face.bear)
         .accessibilityHidden(true)
-    }
-
-    private var disableCompactAnimation: Bool {
-        if #available(iOS 18, *) { return dimmed }
-        return true
     }
 }
 
@@ -538,21 +518,17 @@ struct CompactTrailing: View {
 /// The bear where the island is short of room: the whole bear in a circle 28 points across, placed
 /// per pose (`ActivityBear.circleOrigin`).
 private struct NarrowBear: View {
-    var bear: ActivityBear
+    var face: ActivityFace
     var body: some View {
         let side = ActivityMetrics.circleBear
-        let origin = bear.circleOrigin
+        let origin = face.bear.circleOrigin
         let circle = ActivityMetrics.narrowCircle
-        ZStack {
-            Image(bear.smallImage).resizable().interpolation(.high)
-                .frame(width: side, height: side)
-                .offset(x: origin.x, y: origin.y)
-                .frame(width: circle, height: circle, alignment: .topLeading)
-                .id(bear)
-                .transition(.opacity)
-        }
-        .frame(width: circle, height: circle)
-        .clipShape(.circle)
+        Image(face.bear.smallImage).resizable().interpolation(.high)
+            .frame(width: side, height: side)
+            .modifier(BearTilt(degrees: face.bearTilt))
+            .offset(x: origin.x, y: origin.y)
+            .frame(width: circle, height: circle, alignment: .topLeading)
+            .clipShape(.circle)
     }
 }
 
@@ -560,42 +536,43 @@ private struct NarrowBear: View {
 /// circle's visible part (the circle less the 4.33 points the system cuts off), placed per pose.
 struct MinimalView: View {
     var face: ActivityFace
-    @Environment(\.isLuminanceReduced) private var dimmed
     var body: some View {
         let side = ActivityMetrics.circleBear
         let inset = ActivityMetrics.compactClip
         let origin = face.bear.circleOrigin
         let circle = ActivityMetrics.compactHeight
-        let disableAnimation: Bool = { if #available(iOS 18, *) { return dimmed } else { return true } }()
         LimitedWidth { narrow in
             if narrow {
-                NarrowBear(bear: face.bear)
+                NarrowBear(face: face)
             } else {
-                ZStack {
-                    if #available(iOS 18, *) {
-                        Image(face.bear.smallImage).resizable().interpolation(.high)
-                            .frame(width: side, height: side)
-                            .offset(x: inset + origin.x, y: inset + origin.y)
-                            .frame(width: circle, height: circle, alignment: .topLeading)
-                            .id(face.bear)
-                            .transition(.opacity)
-                    } else {
-                        Image(face.bear.smallImage).resizable().interpolation(.high)
-                            .frame(width: side, height: side)
-                            .offset(x: inset + origin.x, y: inset + origin.y)
-                            .frame(width: circle, height: circle, alignment: .topLeading)
-                    }
-                }
-                .frame(width: circle, height: circle)
-                .clipShape(.circle)
+                Image(face.bear.smallImage).resizable().interpolation(.high)
+                    .frame(width: side, height: side)
+                    .modifier(BearTilt(degrees: face.bearTilt))
+                    .offset(x: inset + origin.x, y: inset + origin.y)
+                    .frame(width: circle, height: circle, alignment: .topLeading)
+                    .clipShape(.circle)
             }
         }
-        .animation(disableAnimation ? nil : ActivityMotion.pose, value: face.bear)
         .accessibilityHidden(true)
     }
 }
 
 // MARK: Pieces
+
+/// Animate a stable leaf between system snapshots. Recreating the compact slot can stall iOS 17.
+private struct BearTilt: ViewModifier {
+    var degrees: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isLuminanceReduced) private var dimmed
+
+    func body(content: Content) -> some View {
+        let still = reduceMotion || dimmed
+        return content
+            .rotationEffect(.degrees(still ? 0 : degrees))
+            .animation(still ? nil : ActivityMotion.pose, value: degrees)
+            .transaction { if still { $0.animation = nil; $0.disablesAnimations = true } }
+    }
+}
 
 /// The bear in a corner: the whole square picture, its lower edge on the surface's, darkening
 /// towards that edge as if it came up from inside. A new state changes the pose where the bear stands.

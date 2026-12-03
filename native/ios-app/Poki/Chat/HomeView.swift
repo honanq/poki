@@ -9,7 +9,7 @@ import SwiftUI
 // MARK: Timing
 
 /// The change from the home page to the conversation, counted from Send: Poki's picture rises into
-/// the top bar and the greeting rises under it, fading, both on one animation (`flight`, 0.35 s); the
+/// the top bar and the greeting rises under it, fading, both on one animation (`flight`, 0.25 s); the
 /// pills fade and sink 14 points in 180 ms, the light takes from 60 to 510 ms to sink to the bottom
 /// edge, the new-conversation button turns up on 300 to 480 ms, and your words rise out of the message
 /// field on their own spring (response 0.45, damping 0.85). Every piece is driven by the
@@ -40,7 +40,7 @@ enum HomeMotion {
 
     /// Poki's picture and the greeting under it go together, on one animation: up into the top bar
     /// as the conversation begins, the greeting fading as it rises, and back down for a new one.
-    static func flight(_ reduce: Bool) -> Animation { paced(reduce ? fade : .smooth(duration: 0.35)) }
+    static func flight(_ reduce: Bool) -> Animation { paced(reduce ? fade : .smooth(duration: 0.25)) }
     /// The message field taking the home page up, or letting it down: the greeting and Poki's picture
     /// over it move on this one animation.
     static let lift = Animation.interpolatingSpring(mass: 3, stiffness: 1000, damping: 500, initialVelocity: 0)
@@ -104,7 +104,7 @@ struct PokiPortrait: View {
             // The board's bear is 50 points in the 56-point circle, 6 points down, so the circle
             // cuts it at the chest.
             ModelBear(act: mood.act, side: side * 50 / 56, pokes: pokes) {
-                BlinkingFace(mood: mood, side: side * 50 / 56)
+                BlinkingFace(mood: mood, side: side * 50 / 56, chatPace: true)
             }
             .frame(width: side * 50 / 56, height: side * 50 / 56)
             .offset(y: side * 3 / 56)

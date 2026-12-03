@@ -130,6 +130,7 @@ struct ActivityFace: Hashable {
     /// SF Symbol used for the in-app debug preview list icon.
     var symbol: String = "sparkles"
     var bear: ActivityBear
+    var bearTilt: Double = 0
     var size: Size
     /// The small line over the title, in the accent colour: the app a run is in, the setup checklist's step.
     var kicker: String? = nil
@@ -322,6 +323,18 @@ extension PokiState {
             face.bottom = .none
             face.compact = .text(String(activity: "Stalled"), .quiet)
             face.stale = true
+        }
+        // Keep the same angle on timer, text and screenshot refreshes. Only successful work gets a beat.
+        let successes = max(0, stepCount - failedCount)
+        switch face.bear {
+        case .phone: face.bearTilt = successes.isMultiple(of: 2) ? -3.5 : 3.5
+        case .checking: face.bearTilt = -2.5
+        case .needs: face.bearTilt = -4.5
+        case .turn: face.bearTilt = 2.5
+        case .done: face.bearTilt = 4.5
+        case .tripped: face.bearTilt = -3
+        case .thinking: face.bearTilt = 2
+        case .paused, .ready: face.bearTilt = 0
         }
         return face
     }
