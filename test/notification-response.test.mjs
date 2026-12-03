@@ -29,6 +29,7 @@ test('notification response completion returns to UIKit on the main thread', { s
       join(fixture, 'main.swift'), join(dir, 'Delivery.o'), '-o', executable]);
     const { stdout } = await exec(executable, [], { timeout: 10_000 });
     process.stdout.write(stdout);
+    assert.match(stdout, /PASS: choice delivered to background bridge/);
     assert.match(stdout, /PASS: notification responses complete on the main thread/);
   } catch (error) {
     if (error.stdout) process.stdout.write(error.stdout);

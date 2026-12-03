@@ -880,6 +880,7 @@ final class ChatModel {
         question.countedScrollRequestID = original
         if running { Haptics.received() }
         entries.append(question)
+        if kind == .poki, running, !isSample, ChatModel.delegatedBusy == nil { app.chatMessageAdded(text) }
         return text
     }
 
@@ -902,7 +903,10 @@ final class ChatModel {
             if current { finishPlan(stopped: stopAsked) }
             // The direct engine does not say when its task ends: the quiet wait finishes the run.
             if !current || app.drivesDuoCompanion { app.finishTask(localTask: localTask) } else {
-                app.chatReleasesRun()
+                let latest = entries.last.flatMap { entry -> String? in
+                    if case .poki(let line) = entry.kind { return line }; return nil
+                }
+                app.directChatEnded(reply: completed && !stopAsked ? latest : nil)
                 app.clearTaskScreenshots(localTask: localTask)
             }
             logEnd("direct", outcome: nil, session: prepared.runSession, text: prepared.text, stopped: !current)
@@ -1175,7 +1179,7 @@ final class ChatModel {
         if isRetry { _ = taskCardIndex(create: true) }
         // Split View needs both apps before the first model tool runs.
         if splitViewSession != nil { app.prepareForTask() }
-        await app.chatTaskBegan(splitViewSession: splitViewSession)
+        await app.chatTaskBegan(splitViewSession: splitViewSession, ownerChat: kind == .poki && !isSample && ChatModel.delegatedBusy == nil)
         // find_app and the task's icons see the phone's current apps.
         InstalledApps.shared.refreshSoon()
         AppLog.shared.add("chat", "task started: \(engine), \(provider.rawValue)/\(model)")
@@ -1838,9 +1842,19 @@ final class ChatModel {
         entries.append(ChatEntry(.question(question)))
         Haptics.received()
         waitingQuestion = question
-        app.chatQuestionAsked(id: question.id, text: question.text)
         AppLog.shared.add("chat", "asked the owner (\(question.options.count) options)")
-        let answer = await withCheckedContinuation { questionAnswer = $0 }
+        let owner = kind == .poki && taskAsks && !isSample && ChatModel.delegatedBusy == nil
+        let turn = runToken, session = sessionID
+        let answer = await withCheckedContinuation { (continuation: CheckedContinuation<(text: String, picked: Bool)?, Never>) in
+            questionAnswer = continuation
+            app.chatQuestionAsked(id: question.id, text: question.text, choices: owner ? question.options.map(\.label) : nil) { [weak self] index in
+                guard let self, self.running, !self.stopAsked, !self.isSample,
+                      self.runToken == turn, self.sessionID == session, self.questionAnswer != nil,
+                      self.waitingQuestion?.id == question.id, question.options.indices.contains(index) else { return false }
+                self.answer(question.options[index].label, picked: true)
+                return self.waitingQuestion == nil
+            }
+        }
         guard let answer else { return PokiCore.ToolAnswer(text: Harness.questionStopped, jpeg: nil, isError: true) }
         return PokiCore.ToolAnswer(text: Harness.answered(answer.text, picked: answer.picked), jpeg: nil, isError: false)
     }
@@ -2080,6 +2094,9 @@ final class ChatModel {
     }
 
     private func showCard(_ card: ResultCard) {
+        if kind == .poki, running, !isSample, ChatModel.delegatedBusy == nil {
+            app.chatMessageAdded(String(activity: "New result card"))
+        }
         if let id = cardID, let i = entries.firstIndex(where: { $0.id == id }) {
             entries[i].kind = .card(card)
             entries[i].chosen = nil
@@ -2108,6 +2125,9 @@ final class ChatModel {
         keepBrowserVisit()
         let card = ChatEntry(.browser(BrowserVisit()))
         entries.append(card)
+        if kind == .poki, running, !isSample, ChatModel.delegatedBusy == nil {
+            app.chatMessageAdded(String(activity: "Opened browser"))
+        }
         liveBrowser = card.id
     }
 
@@ -2159,6 +2179,12 @@ final class ChatModel {
     private func add(_ kind: ChatEntry.Kind) {
         if case .poki = kind, self.kind == .poki, running { Haptics.received() }
         entries.append(ChatEntry(kind))
+        guard self.kind == .poki, running, !isSample, ChatModel.delegatedBusy == nil else { return }
+        switch kind {
+        case .poki(let text): app.chatMessageAdded(text)
+        case .note(.problem): app.chatMessageAdded(StatusWord.error.text)
+        default: break
+        }
     }
 
     private func markDelivered(_ id: UUID) {

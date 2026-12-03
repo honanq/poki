@@ -36230,18 +36230,18 @@
         }
       }
     },
-    "Tap Allow or Don’t Allow in the Live Activity, a notification, or Poki." : {
+    "Receive chat updates, answer questions, and allow or deny operations in the Live Activity or notifications." : {
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在实时活动、通知或 Poki 中点按“允许”或“不允许”。"
+            "value" : "在实时活动中查看聊天动态、回答选项题，或允许和拒绝操作。也可长按通知作答。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在即時動態、通知或 Poki 中點按「允許」或「不允許」。"
+            "value" : "在即時動態中查看對話更新、回答選擇題，或允許及拒絕操作。也可長按通知作答。"
           }
         }
       }

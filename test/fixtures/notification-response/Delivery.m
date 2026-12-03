@@ -15,15 +15,17 @@
 @end
 
 static void deliver(id<UNUserNotificationCenterDelegate> delegate, NSUInteger index) {
-    NSArray *actions = @[UNNotificationDefaultActionIdentifier, @"approval.allow", @"approval.deny", @"unknown"];
+    NSArray *actions = @[UNNotificationDefaultActionIdentifier, @"approval.allow", @"approval.deny", @"unknown", @"test.choice"];
     if (index == actions.count) {
         puts("PASS: notification responses complete on the main thread");
         exit(0);
     }
     UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-    content.userInfo = index == 0 ? @{@"poki_link": @"poki://setup"} : @{@"approval": @"test-approval"};
+    BOOL isApproval = index == 1 || index == 2;
+    content.userInfo = isApproval ? @{@"approval": @"test-approval"} : @{};
+    content.categoryIdentifier = isApproval ? @"approval" : @"";
     TestNotification *notification = [TestNotification new];
-    notification.request = [UNNotificationRequest requestWithIdentifier:@"test" content:content trigger:nil];
+    notification.request = [UNNotificationRequest requestWithIdentifier:(isApproval ? @"approval-test-approval" : @"poki-question") content:content trigger:nil];
     TestResponse *response = [TestResponse new];
     response.notification = notification;
     response.actionIdentifier = actions[index];

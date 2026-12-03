@@ -1110,7 +1110,7 @@ struct SecurityApprovalSections: View {
                     VStack(alignment: .leading, spacing: 6) {
                         switch model.approvalMode {
                         case .reply: Text("Poki asks in the chat and proceeds after you reply.")
-                        case .confirm: Text("Tap Allow or Don’t Allow in the Live Activity, a notification, or Poki.")
+                        case .confirm: Text("Receive chat updates, answer questions, and allow or deny operations in the Live Activity or notifications.")
                         case .off: Text("Optional steps run automatically without asking.")
                         }
                         if more {

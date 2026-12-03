@@ -272,6 +272,37 @@ final class LiveActivityTests: XCTestCase {
         }
     }
 
+    func testLiveChoiceIsOneUseAndInvalidAfterModeSwitch() async throws {
+        try await withFinishWindow(dynamicIsland: true) {
+            try await withSessionApp { app, activities in
+                let mode = app.approvalMode
+                defer { app.chatQuestionEnded(id: "question", answered: false); app.approvalMode = mode; app.stopFromOutside(AppModel.liveActivityStop) }
+                app.approvalMode = .confirm
+                app.becameActive()
+                await app.chatTaskBegan()
+                let activity = try XCTUnwrap(activities().first)
+                var chosen: [Int] = []
+                app.chatQuestionAsked(id: "question", text: "Which contact?", choices: ["Alice", "Bob"]) { index in
+                    chosen.append(index)
+                    app.chatQuestionEnded(id: "question", answered: true)
+                    return true
+                }
+                for _ in 0..<100 where activity.content.state.question?.choiceToken == nil { try await Task.sleep(for: .milliseconds(40)) }
+                let first = try XCTUnwrap(activity.content.state.question?.choiceToken)
+                app.approvalMode = .reply
+                let obsolete = await ChoiceIntentBridge.submit(token: first, index: 1)
+                XCTAssertFalse(obsolete)
+                app.approvalMode = .confirm
+                for _ in 0..<100 where activity.content.state.question?.choiceToken == first || activity.content.state.question?.choiceToken == nil { try await Task.sleep(for: .milliseconds(40)) }
+                let token = try XCTUnwrap(activity.content.state.question?.choiceToken)
+                let answered = await ChoiceIntentBridge.submit(token: token, index: 1)
+                let duplicate = await ChoiceIntentBridge.submit(token: token, index: 0)
+                XCTAssertTrue(answered); XCTAssertFalse(duplicate)
+                XCTAssertEqual(chosen, [1]); XCTAssertTrue(app.approvals.isEmpty)
+            }
+        }
+    }
+
     /// The Live Activity counts the chat's plan from the first step on the phone (the chat publishes it
     /// before that step, while the activity is idle or still shows the last run as finished), and a
     /// finished run's plan never carries into the next run.

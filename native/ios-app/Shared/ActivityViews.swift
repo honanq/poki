@@ -86,6 +86,10 @@ enum ActivityMetrics {
             Sizes(island: face.bottom.hasLine ? 136 : face.endsTalk ? (face.hasKicker ? 154 : 142) : 124,
                   islandBear: 96, islandLeft: 104,
                   lock: face.bottom.hasLine ? 134 : 124, lockBear: 116, lockLeft: 122, lockBearInset: 4)
+        case .asking where face.bottom.isChoice:
+            // Leave the row room for three distinct labels on a narrow island or Lock Screen banner.
+            Sizes(island: 160, islandBear: 52, islandLeft: 68,
+                  lock: 160, lockBear: 58, lockLeft: 64, lockBearInset: 0)
         case .asking:
             // A two-line question as the title, or a Don’t Ask Again row, takes the island's full 160 points.
             Sizes(island: face.contentLines > 1 || face.offersStopAsking ? 160 : 150, islandBear: 128, islandLeft: 130,
@@ -114,6 +118,7 @@ extension ActivityFace.Bottom {
     /// One button across the card (Continue, Answer in Poki): the time goes beside it.
     var isHandoff: Bool { switch self { case .handoff, .answer: true; default: false } }
     var isApproval: Bool { if case .approval = self { true } else { false } }
+    var isChoice: Bool { if case .choices = self { true } else { false } }
 }
 
 extension ActivityFace {
@@ -319,7 +324,7 @@ struct IslandBottom: View {
     }
 
     @ViewBuilder private func words(_ palette: ActivityPalette) -> some View {
-        let hasKicker = face.hasKicker
+        let hasKicker = face.hasKicker && !face.bottom.isChoice
         if case .progress(let line, let stop) = face.bottom {
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -675,6 +680,7 @@ private struct Title: View {
             let stepLike = face.size == .working || face.size == .low
             let lines = large ? 1 : max(face.contentLines, 1)
             Text(face.content)
+                .privacySensitive(face.bottom.isChoice)
                 .font(large ? theme.status : lines > 1 ? theme.question : stepLike ? theme.step : theme.title).tracking(theme.titleTracking)
                 .foregroundStyle(palette.text.opacity(face.stale ? 0.72 : 1))
                 .lineLimit(lines).minimumScaleFactor(large ? 0.65 : 0.8)
@@ -698,6 +704,7 @@ private struct Subtitle: View {
         if let subtitle = face.subtitle {
             let lines = min(max(lines ?? 1, face.subtitleLines), most ?? .max)
             Text(subtitle)
+                .privacySensitive()
                 .font(theme.subtitle)
                 .foregroundStyle(palette.reason)
                 .lineLimit(lines)
@@ -782,21 +789,46 @@ private struct Control: View {
         case .approval(let id):
             ApprovalButtons(approvalID: id, surface: surface, stopAsking: face.offersStopAsking)
                 .transition(.activityRow)
+        case .choices(let token, let labels):
+            // Pick the entire row or the chat link. Never truncate two different choices to the same title.
+            ViewThatFits(in: .vertical) {
+                HStack(spacing: 6) {
+                    ForEach(labels.indices, id: \.self) { index in
+                        Button(intent: ChoiceIntent(token: token, index: index)) {
+                            Text(verbatim: labels[index])
+                                .font(theme.kicker).multilineTextAlignment(.center)
+                                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 6)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .foregroundStyle(palette.text)
+                                .background(palette.buttonFill, in: .capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .privacySensitive()
+                    }
+                }
+                openLink(String(activity: "Answer in Poki"), to: ActivityLink.chat, palette: palette)
+            }
+            .frame(height: 44)
         case .handoff(let id):
             HandoffDoneButton(handoffID: id, surface: surface)
                 .transition(.activityRow)
         case .openPoki, .answer:
-            Link(destination: face.link) {
-                Text(face.bottom == .answer ? String(activity: "Answer in Poki") : String(activity: "Open Poki"))
-                    .font(theme.button)
-                    .foregroundStyle(palette.text)
-                    .frame(maxWidth: .infinity, minHeight: ActivityMetrics.button, maxHeight: ActivityMetrics.button)
-                    .background(palette.buttonFill, in: .capsule)
-            }
-            .transition(.activityRow)
+            openLink(face.bottom == .answer ? String(activity: "Answer in Poki") : String(activity: "Open Poki"),
+                     to: face.link, palette: palette).transition(.activityRow)
         case .segments(let number, let count):
             SegmentLine(step: number, total: count, palette: palette)
                 .transition(.activityRow)
+        }
+    }
+
+    private func openLink(_ title: String, to url: URL, palette: ActivityPalette) -> some View {
+        Link(destination: url) {
+            Text(title)
+                .font(theme.button)
+                .foregroundStyle(palette.text)
+                .frame(maxWidth: .infinity, minHeight: ActivityMetrics.button, maxHeight: ActivityMetrics.button)
+                .background(palette.buttonFill, in: .capsule)
         }
     }
 }

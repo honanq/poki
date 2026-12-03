@@ -12,9 +12,30 @@ enum ApprovalNotice {
     static let deny = "approval.deny"
     static let stopAsking = "approval.stop"
 
+    @MainActor private static var registration: Task<Void, Never>?
+
     /// Allow and Don't Allow on the notification itself (touch and hold it, or pull it down), so an
     /// approval can be answered without opening Poki. Allow asks for Face ID or the passcode first.
-    @MainActor static func registerActions() {
+    @discardableResult @MainActor static func registerActions() -> Task<Void, Never> {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = ApprovalNoticeDelegate.shared
+        if let registration { return registration }
+        let task = Task { @MainActor in
+            let existing = await center.notificationCategories()
+            // Read the current question *after* the await: rapid replacements share this refresh.
+            var categories = existing.filter {
+                $0.identifier != category && $0.identifier != optionalCategory && !$0.identifier.hasPrefix(QuestionNotice.categoryPrefix)
+            }
+            categories.formUnion(approvalCategories())
+            if let choice = QuestionNotice.currentCategory { categories.insert(choice) }
+            center.setNotificationCategories(categories)
+            registration = nil
+        }
+        registration = task
+        return task
+    }
+
+    @MainActor private static func approvalCategories() -> [UNNotificationCategory] {
         let allowAction = UNNotificationAction(identifier: allow, title: AppLocalization.text(LocalizedStringResource("Allow")),
                                                options: [.authenticationRequired], icon: UNNotificationActionIcon(systemImageName: "checkmark"))
         let denyAction = UNNotificationAction(identifier: deny, title: AppLocalization.text(LocalizedStringResource("Don’t Allow")),
@@ -25,13 +46,11 @@ enum ApprovalNotice {
                                                options: [.hiddenPreviewsShowTitle])
         let optional = UNNotificationCategory(identifier: optionalCategory, actions: [allowAction, denyAction, stopAction], intentIdentifiers: [],
                                               options: [.hiddenPreviewsShowTitle])
-        let center = UNUserNotificationCenter.current()
-        center.setNotificationCategories([approvals, optional])
-        center.delegate = ApprovalNoticeDelegate.shared
+        return [approvals, optional]
     }
 
     static func requestPermission() {
-        Task { @MainActor in registerActions() }
+        Task { @MainActor in _ = registerActions() }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
             Task { @MainActor in AppLog.shared.add("notice", granted ? "notifications allowed" : "notifications not allowed") }
         }
@@ -60,24 +79,25 @@ enum ApprovalNotice {
     }
 }
 
-/// Answers from the notification's buttons go the same way as the Live Activity's (ApprovalIntentBridge).
+/// Notification buttons submit through the same question or approval bridge as the Live Activity.
 final class ApprovalNoticeDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = ApprovalNoticeDelegate()
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        let id = response.notification.request.content.userInfo["approval"] as? String
+        let request = response.notification.request
         let action = response.actionIdentifier
-        DispatchQueue.main.async {
-            guard let id, [ApprovalNotice.allow, ApprovalNotice.deny, ApprovalNotice.stopAsking].contains(action) else {
-                completionHandler()
-                return
-            }
-            Task { @MainActor in
+        Task { @MainActor in
+            defer { completionHandler() }
+            if let pick = QuestionNotice.selection(request: request, action: action) {
+                await ChoiceIntentBridge.submit(token: pick.token, index: pick.index)
+            } else if let id = request.content.userInfo["approval"] as? String,
+                      request.identifier == "approval-\(id)",
+                      [ApprovalNotice.category, ApprovalNotice.optionalCategory].contains(request.content.categoryIdentifier),
+                      [ApprovalNotice.allow, ApprovalNotice.deny, ApprovalNotice.stopAsking].contains(action) {
                 await ApprovalIntentBridge.submit(ApprovalDecision(approvalID: id, approved: action != ApprovalNotice.deny,
-                                                                   stopAsking: action == ApprovalNotice.stopAsking,
-                                                                   waitForIslandCollapse: false))
-                completionHandler()
+                                                                  stopAsking: action == ApprovalNotice.stopAsking,
+                                                                  waitForIslandCollapse: false))
             }
         }
     }
@@ -145,31 +165,82 @@ enum AttentionNotice {
     }
 }
 
-/// The one reminder for the chat's question: ten minutes after it was asked, if it still waits. The
-/// Live Activity says the question at once; this banner comes once and never again. Scheduled with the
-/// system, so it comes while Poki is in the background too.
+/// A reminder after ten minutes, plus an immediate banner when the caller needs a fallback.
 enum QuestionNotice {
     static let id = "poki-question"
     static let immediateID = "poki-question-now"
     static let after: TimeInterval = 600
 
-    @MainActor static func schedule(text: String, immediate: Bool = false) {
+    static let categoryPrefix = "poki.question.choice."
+    @MainActor private static var choice: (token: String, category: UNNotificationCategory)?
+    @MainActor static var currentCategory: UNNotificationCategory? { choice?.category }
+
+    @MainActor static func schedule(text: String, immediate: Bool = false,
+                                    choiceToken: String? = nil, choices: [String]? = nil, fallbackDelay: TimeInterval = 0) {
+        let replacingChoice = choice != nil
+        choice = nil
+        clearNotices()
         let content = UNMutableNotificationContent()
         content.title = StatusWord.needsAnswer.text
         content.body = String(text.prefix(160))
         content.sound = .default
         content.interruptionLevel = .timeSensitive
+        if let token = choiceToken, !token.isEmpty, let choices, let category = makeCategory(choices) {
+            choice = (token, category)
+            content.categoryIdentifier = category.identifier
+            // Keep the opaque token and option labels out of the banner body.
+            content.userInfo = ["choiceToken": token]
+            let registration = ApprovalNotice.registerActions()
+            Task { @MainActor in
+                await registration.value
+                guard currentCategory?.identifier == category.identifier else { return }
+                post(content, immediate: immediate, fallbackDelay: fallbackDelay)
+            }
+        } else {
+            if replacingChoice { ApprovalNotice.registerActions() }
+            post(content, immediate: immediate)
+        }
+    }
+
+    private static func makeCategory(_ labels: [String]) -> UNNotificationCategory? {
+        guard (2...3).contains(labels.count) else { return nil }
+        let titles = labels.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+        guard titles.allSatisfy({ !$0.isEmpty }), Set(titles).count == titles.count else { return nil }
+        // Even a delivered banner from the previous question must never acquire the new buttons.
+        let identifier = categoryPrefix + UUID().uuidString
+        let actions = titles.enumerated().map { index, title in
+            UNNotificationAction(identifier: "\(identifier).\(index)", title: title, options: [.authenticationRequired])
+        }
+        return UNNotificationCategory(identifier: identifier, actions: actions, intentIdentifiers: [], options: [])
+    }
+
+    @MainActor static func selection(request: UNNotificationRequest, action: String) -> (token: String, index: Int)? {
+        guard request.identifier == id || request.identifier == immediateID,
+              let choice, request.content.categoryIdentifier == choice.category.identifier,
+              request.content.userInfo["choiceToken"] as? String == choice.token,
+              let index = choice.category.actions.firstIndex(where: { $0.identifier == action }) else { return nil }
+        return (choice.token, index)
+    }
+
+    @MainActor private static func post(_ content: UNMutableNotificationContent, immediate: Bool, fallbackDelay: TimeInterval = 0) {
         let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [id])
         center.add(UNNotificationRequest(identifier: id, content: content,
                                          trigger: UNTimeIntervalNotificationTrigger(timeInterval: after, repeats: false)))
         if immediate {
-            center.removeDeliveredNotifications(withIdentifiers: [immediateID])
-            center.add(UNNotificationRequest(identifier: immediateID, content: content, trigger: nil))
+            let later = fallbackDelay > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: fallbackDelay, repeats: false) : nil
+            center.add(UNNotificationRequest(identifier: immediateID, content: content, trigger: later))
         }
     }
 
     @MainActor static func cancel() {
+        if choice != nil {
+            choice = nil
+            ApprovalNotice.registerActions()
+        }
+        clearNotices()
+    }
+
+    private static func clearNotices() {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [id, immediateID])
         center.removeDeliveredNotifications(withIdentifiers: [id, immediateID])

@@ -33,6 +33,45 @@ enum ApprovalIntentBridge {
     }
 }
 
+/// A preference, not permission to perform a step. A missing live task must not queue an answer for later.
+@MainActor
+enum ChoiceIntentBridge {
+    typealias Handler = @MainActor @Sendable (String, Int) async -> Bool
+    private static var handler: Handler?
+
+    static func install(_ handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    @discardableResult
+    static func submit(token: String, index: Int) async -> Bool {
+        guard !token.isEmpty, (0..<3).contains(index), let handler else { return false }
+        return await handler(token, index)
+    }
+}
+
+struct ChoiceIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Answer question"
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+    static let openAppWhenRun = false
+    static let isDiscoverable = false
+
+    @Parameter(title: "Question") var token: String
+    @Parameter(title: "Option") var index: Int
+
+    init() {}
+    init(token: String, index: Int) {
+        self.token = token
+        self.index = index
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await ChoiceIntentBridge.submit(token: token, index: index)
+        return .result()
+    }
+}
+
 /// PokiCore sends no input at all while an approval is pending, so the automation cannot press this
 /// button itself. Allow asks for Face ID or the passcode first. None of the approval intents opens
 /// Poki (`openAppWhenRun` is false): the owner stays in the app the agent is working in, and the

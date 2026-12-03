@@ -9,12 +9,14 @@ import Foundation
 /// the app writes it to the App Group container and the state carries only its version.
 struct PokiActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
+        typealias Question = PokiActivityAttributes.Question
+
         /// `done` is set by ActivityController itself when the agent has been quiet for a while after a
         /// run of steps; `deciding` by AppModel the moment Allow or Deny is tapped on the Live Activity,
         /// until PokiCore has the answer. `handoff`: the agent cannot act on this screen (a passcode, a
         /// verification, a payment) and the person has to; the agent keeps polling meanwhile. See `Handoff`.
-        /// `question`: the chat's model asked the owner something (ask_user) and waits for the answer, which
-        /// is given in the chat. See `Question`.
+        /// `question`: the chat's model asked the owner something (ask_user) and waits for the answer.
+        /// See `Question`.
         enum Phase: String, Codable, Hashable {
             case idle, working, approval, deciding, pairing, setup, problem, done, stopped, handoff, question
 
@@ -47,7 +49,7 @@ struct PokiActivityAttributes: ActivityAttributes {
         var decision: Bool?
         /// What the person has to do themselves, while phase is `handoff`.
         var handoff: Handoff?
-        /// The chat's question, while phase is `question`. Its options stay in the chat.
+        /// The chat's question, while phase is `question`.
         var question: Question? = nil
         /// The pairing PIN while on-device pairing is waiting for it.
         var pin: String?
@@ -83,6 +85,8 @@ struct PokiActivityAttributes: ActivityAttributes {
 
         /// The model's reported plan, independent of the screen tool completions above.
         var plan: Plan?
+        /// Short, privacy-filtered update for the owner's background chat feed.
+        var chatPreview: String? = nil
     }
     struct BatchInput: Codable, Hashable {
         var action: Int
@@ -118,13 +122,15 @@ struct PokiActivityAttributes: ActivityAttributes {
         var app: String?
         var since: Date
     }
-    /// A question the chat's model asked the owner (ask_user). Only the sentence: the options are
-    /// answered in the chat, never on the Lock Screen, so a locked phone cannot answer for the owner.
+    /// A question the chat's model asked the owner (ask_user), never an approval.
     struct Question: Codable, Hashable {
         var id: String
         /// The model's sentence, at most 160 characters (the payload is capped at 4 KB).
         var text: String
         var since: Date
+        /// Only supplied together in button-confirm mode; the host resolves the index against the live task.
+        var choiceToken: String? = nil
+        var choices: [String]? = nil
     }
     struct Guide: Codable, Hashable {
         var number: Int

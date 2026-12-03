@@ -5,6 +5,7 @@ import PiSwiftAI
 import PokiCore
 import SwiftUI
 import UIKit
+import UserNotifications
 import XCTest
 @testable import Poki
 
@@ -2740,6 +2741,39 @@ final class ChatHarnessTests: XCTestCase {
             }
             XCTAssertTrue(model.approvals.isEmpty)
         }
+    }
+
+    func testContactChoiceReturnsToSameChatTurnWithoutAuthorizingAnAction() async throws {
+        let server = try FakeCompletions(replies: [
+            FakeCompletions.tool("ask_user", ["question": "Which contact?", "options": [["label": "Alice"], ["label": "Bob"]]]),
+            FakeCompletions.text("Selected Bob."),
+        ])
+        let chat = chat(on: server, kind: .poki)
+        let model = try XCTUnwrap(app)
+        let mode = model.approvalMode
+        model.approvalMode = .confirm
+        chat.newConversation()
+        defer {
+            if chat.running { chat.stop() }
+            model.approvalMode = mode
+            model.stopSession()
+            SessionStore.shared.delete(chat.sessionID)
+        }
+        chat.send("Find a contact and ask me which one.")
+        try await until(10) { chat.waitingQuestion != nil }
+        var token: String?
+        for _ in 0..<100 where token == nil {
+            let notices = await UNUserNotificationCenter.current().pendingNotificationRequests()
+            token = notices.first { $0.identifier == QuestionNotice.id }?.content.userInfo["choiceToken"] as? String
+            if token == nil { try await Task.sleep(for: .milliseconds(50)) }
+        }
+        let live = try XCTUnwrap(token)
+        let selected = await ChoiceIntentBridge.submit(token: live, index: 1)
+        let replay = await ChoiceIntentBridge.submit(token: live, index: 0)
+        XCTAssertTrue(selected); XCTAssertFalse(replay)
+        try await until(10) { !chat.running }
+        XCTAssertTrue(model.approvals.isEmpty)
+        XCTAssertTrue(server.requests.contains { Self.toolAnswer($0).contains("Bob") && Self.toolAnswer($0).contains("not an approval") })
     }
 
     func testExplicitBinaryPreferenceIsNotPermission() async throws {

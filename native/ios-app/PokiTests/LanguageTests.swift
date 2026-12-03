@@ -166,7 +166,7 @@ final class LanguageTests: XCTestCase {
         let original = await center.notificationCategories()
         defer { center.setNotificationCategories(original) }
         AppLocalization.shared.preference = "zh-Hant"
-        ApprovalNotice.registerActions()
+        await ApprovalNotice.registerActions().value
         let categories = await center.notificationCategories()
         let actions = try XCTUnwrap(categories.first { $0.identifier == ApprovalNotice.category }).actions
         let allow = try XCTUnwrap(actions.first { $0.identifier == ApprovalNotice.allow })

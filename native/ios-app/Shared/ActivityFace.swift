@@ -112,8 +112,9 @@ struct ActivityFace: Hashable {
         case handoff(id: String)
         /// Open Poki to fix a stopped runner or pairing error.
         case openPoki
-        /// "Answer in Poki": the chat's question is answered in the chat, so the one button opens it.
+        /// "Answer in Poki" when the question has no actionable options on this surface.
         case answer
+        case choices(token: String, labels: [String])
         /// The setup steps: done, the current one, the rest.
         case segments(number: Int, count: Int)
     }
@@ -368,8 +369,8 @@ extension PokiState {
                 kicker: batch == nil ? kicker : (["✓ \(completed)", name].compactMap { $0 }.joined(separator: " · ")),
                 meta: since.map { ActivityFace.Meta.elapsed($0) } ?? ActivityFace.Meta.none,
                 content: title,
-                subtitle: failed ? last : planContext,
-                bottom: .progress(line: name != nil || plan != nil || stepCount > 0, stop: true),
+                subtitle: (phase == .working ? chatPreview?.nonBlank : nil) ?? (failed ? last : planContext),
+                bottom: .progress(line: name != nil || plan != nil || stepCount > 0, stop: chatPreview == nil),
                 thumbnail: hasThumbnail ? .large : .none,
                 compact: stepCount > 0 ? .operations(completed: completed, action: latest)
                     : workingCompact(app: inApp))
@@ -407,7 +408,7 @@ extension PokiState {
                 kicker: line == nil ? nil : StatusWord.done.text,
                 meta: .symbol("checkmark", .accent), lockMeta: ActivityFace.Meta.none,
                 content: line ?? StatusWord.done.text,
-                subtitle: detail.nonBlank,
+                subtitle: chatPreview?.nonBlank ?? detail.nonBlank,
                 bottom: .none,
                 thumbnail: hasThumbnail ? .large : .none,
                 compact: .symbol("checkmark", .accent))
@@ -481,6 +482,12 @@ extension PokiState {
                 compact: .symbol("hand.tap.fill", .accent))
         case .question:
             guard let question else { return quietFace }
+            var bottom: ActivityFace.Bottom = .answer
+            if approval == nil, handoff == nil, let token = question.choiceToken, token.nonBlank != nil,
+               let labels = question.choices, (2...3).contains(labels.count),
+               Set(labels.compactMap(\.nonBlank)).count == labels.count {
+                bottom = .choices(token: token, labels: labels)
+            }
             return ActivityFace(
                 symbol: "questionmark.bubble.fill",
                 bear: .thinking, size: .asking,
@@ -489,7 +496,7 @@ extension PokiState {
                 // The question is the title, in two lines: the kicker already says it waits for an answer,
                 // so no second title repeats it.
                 content: question.text, contentLines: 2,
-                bottom: .answer,
+                bottom: bottom,
                 compact: .waiting(String(activity: "Answer?"), question.since))
         case .idle:
             if let voice {

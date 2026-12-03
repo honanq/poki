@@ -120,6 +120,7 @@ final class AppModel {
                 storage.defaults.set(newValue.rawValue, forKey: ApprovalClassifier.modeKey)
             }
             log.add("approval", "ask before sensitive steps: \(newValue.rawValue)")
+            updateQuestionMode()
             for observer in approvalModeObservers { observer() }
         }
     }
@@ -495,6 +496,11 @@ final class AppModel {
         self.pairer = pairer
         // inFront starts true before the first scene callback, including a background launch.
         self.activity.canStart = { [weak self] in self?.inFront == true && UIApplication.shared.applicationState == .active }
+        self.activity.chatUpdatesEnabled = { [weak self] in
+            guard let self else { return false }
+            return self.approvalMode == .confirm && self.ownerChatFeed
+        }
+        self.activity.chatInputInFlight = { [weak self] in self?.stepUnderWay != nil }
         self.activity.onOperationActiveChanged = { active in
             ScreenWakeLock.shared.setActivityActive(active)
         }
@@ -562,6 +568,9 @@ final class AppModel {
             host.onRetry { [weak self] in Task { @MainActor in self?.prepareJailbreakAutomation() } }
         }
         // Allow and Deny on the Live Activity run in this process and come straight here.
+        ChoiceIntentBridge.install { [weak self] token, index in
+            await self?.pickLiveChoice(token: token, index: index) ?? false
+        }
         ApprovalIntentBridge.install { [weak self] decision in
             guard let self else { return false }
             await self.decide(decision)
@@ -1068,6 +1077,9 @@ final class AppModel {
         // Push an immediate refresh when leaving Poki while a Live Activity is active so iOS 17
         // SpringBoard re-materializes the compact island cleanly instead of leaving a loading spinner.
         if activity.isRunning { activity.refreshPresentation() }
+        if let token = pendingChoice?.token, let q = activity.state.question, q.choiceToken == token {
+            scheduleChoiceNotice(text: q.text, token: token, labels: q.choices)
+        }
         sessionOn || HistoryCapture.isEnabled ? loopback.resume(every: 6) : loopback.pause()
         if pairingUnderWay { log.add("pairing", "Poki in the background while pairing; keep-alive \(pairingKeepAlive.isOn ? "playing" : "off")") }
     }
@@ -2372,7 +2384,15 @@ final class AppModel {
     /// Activity's quiet wait finishes the run, as it does an outside agent's.
     func chatReleasesRun() { activity.setChatOwnsCompletion(false) }
 
+    func directChatEnded(reply: String?) {
+        if approvalMode == .confirm, ownerChatFeed, !inFront, let reply,
+           let line = ActivityController.previewLine(reply) { _ = activity.finishChatReply(line) }
+        ownerChatFeed = false
+        chatReleasesRun()
+    }
+
     func chatTaskStopped() {
+        ownerChatFeed = false
         chatTaskActive = false
         ScreenWakeLock.shared.clear()
         endLiveActivityTaskGeneration()
@@ -2383,7 +2403,8 @@ final class AppModel {
     /// The chat's task began (Poki is in front): the Live Activity is there for it, with no old plan.
     /// The chat says when the task ends (chatTaskEnded), so until then a pause between steps, while the
     /// model thinks, never reads as the end of the run (ESP-954).
-    func chatTaskBegan(splitViewSession: String? = nil) async {
+    func chatTaskBegan(splitViewSession: String? = nil, ownerChat: Bool = true) async {
+        ownerChatFeed = ownerChat
         log.add("session-timing", String(format: "task_submitted uptime=%.6f", ProcessInfo.processInfo.systemUptime))
         // The runner backend also stays in its task while the model thinks between screen calls.
         chatTaskActive = true
@@ -2447,15 +2468,60 @@ final class AppModel {
         }
     }
 
-    /// The chat's model asked the owner something (ask_user) and waits: the Live Activity says so until
-    /// the answer comes, and a notification banner alerts immediately when away from Poki.
-    func chatQuestionAsked(id: String, text: String) {
+    private var ownerChatFeed = false
+    private var pendingChoice: (id: String, labels: [String], token: String?, select: @MainActor (Int) -> Bool)?
+
+    func chatMessageAdded(_ text: String) {
+        guard approvalMode == .confirm, ownerChatFeed else { return }
+        activity.publishChatUpdate(text)
+    }
+
+    /// UI tokens are app-generated. The model's tool-call ID is not an answer credential.
+    func chatQuestionAsked(id: String, text: String, choices: [String]? = nil,
+                           select: (@MainActor (Int) -> Bool)? = nil) {
+        pendingChoice = nil
+        if let choices, let select, (2...3).contains(choices.count), Set(choices).count == choices.count,
+           choices.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 256 }), text.count <= 160, text.utf8.count <= 640 {
+            pendingChoice = (id, choices, approvalMode == .confirm ? UUID().uuidString : nil, select)
+        }
+        let token = pendingChoice?.token
+        let labels = token == nil ? nil : pendingChoice?.labels
         if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
         activity.update { state in
-            state.question = .init(id: id, text: String(text.prefix(160)), since: Date())
-            state.phase = .question
+            state.question = .init(id: id, text: String(text.prefix(160)), since: Date(), choiceToken: token, choices: labels)
+            if state.approval == nil && state.handoff == nil { state.phase = .question }
         }
-        QuestionNotice.schedule(text: text, immediate: !inFront)
+        scheduleChoiceNotice(text: text, token: token, labels: labels)
+    }
+
+    private func scheduleChoiceNotice(text: String, token: String?, labels: [String]?) {
+        QuestionNotice.schedule(text: text, immediate: !inFront, choiceToken: token, choices: labels,
+                                fallbackDelay: token != nil && activity.isRunning ? ApprovalNotice.islandReminderDelay : 0)
+    }
+
+    private func updateQuestionMode() {
+        if approvalMode != .confirm, activity.state.chatPreview != nil { activity.update { $0.chatPreview = nil } }
+        guard let pending = pendingChoice, let q = activity.state.question, q.id == pending.id,
+              (pending.token != nil) != (approvalMode == .confirm) else { return }
+        let token = approvalMode == .confirm ? UUID().uuidString : nil
+        let labels = token == nil ? nil : pending.labels
+        pendingChoice?.token = token
+        activity.update { $0.question?.choiceToken = token; $0.question?.choices = labels }
+        QuestionNotice.cancel()
+        scheduleChoiceNotice(text: q.text, token: token, labels: labels)
+    }
+
+    func pickLiveChoice(token: String, index: Int) async -> Bool {
+        guard approvalMode == .confirm, let pending = pendingChoice, pending.token == token,
+              pending.labels.indices.contains(index), activity.state.phase == .question,
+              let q = activity.state.question, q.id == pending.id,
+              Date().timeIntervalSince(q.since) < ActivityController.questionStaleInterval, activity.state.approval == nil,
+              activity.state.handoff == nil else { return false }
+        // Recheck after suspension: answering from chat, a second tap or changing mode invalidates the token.
+        if ActivityController.hasDynamicIsland() { try? await Task.sleep(for: .seconds(Self.islandCollapse)) }
+        guard !Task.isCancelled, approvalMode == .confirm, pendingChoice?.token == token,
+              activity.state.question?.choiceToken == token, activity.state.phase == .question else { return false }
+        return pending.select(index)
     }
 
     /// Context share confirmation from Screen History (`personal_context`): surface it on the Live
@@ -2504,6 +2570,8 @@ final class AppModel {
 
     /// The question was answered, or its task stopped: the run goes on, or ends as a stopped task does.
     func chatQuestionEnded(id: String, answered: Bool) {
+        guard activity.state.question?.id == id else { return }
+        pendingChoice = nil
         QuestionNotice.cancel()
         activity.update { state in
             guard state.question?.id == id else { return }
@@ -2530,8 +2598,15 @@ final class AppModel {
 
     /// End the task, return to Poki and finish its Live Activity.
     func chatTaskEnded(reply: String?, session: String, acted: Bool, inSplitView: Bool = false, result: String? = nil, task: String? = nil, localTask: String? = nil) {
+        defer { ownerChatFeed = false }
         lastShot = nil
         guard acted else {
+            if approvalMode == .confirm, ownerChatFeed, !inFront, activity.isRunning,
+               let reply, let line = ActivityController.previewLine(reply), activity.state.phase == .working, activity.finishChatReply(line) {
+                if !inSplitView { finishTask(localTask: localTask) }
+                else if let localTask { clearTaskScreenshots(localTask: localTask) }
+                return
+            }
             if !inSplitView { finishTask(localTask: localTask) }
             else if let localTask { clearTaskScreenshots(localTask: localTask) }
             // A turn that never touched the phone: nothing ran, so nothing is left showing as working.

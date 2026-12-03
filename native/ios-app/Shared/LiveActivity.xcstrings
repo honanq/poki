@@ -1,6 +1,24 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "New chat update" : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "聊天有新动态" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "對話有新動態" } }
+      }
+    },
+    "New result card" : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "有新的结果卡片" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "有新的結果卡片" } }
+      }
+    },
+    "Opened browser" : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已打开浏览器" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "已開啟瀏覽器" } }
+      }
+    },
     "Set location to Always, and keep Live Activities on." : {
       "localizations" : {
         "zh-Hans" : {

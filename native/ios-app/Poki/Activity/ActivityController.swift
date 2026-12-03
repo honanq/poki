@@ -20,10 +20,9 @@ import UniformTypeIdentifiers
 /// - approval asked (always, never throttled): the screen lights even when locked;
 /// - a run finishes (quiet for `finishAfter`), a problem, a pairing code, paired.
 ///
-/// Never while the runner may be sending input: an alert expands the Dynamic Island over the top
-/// of the screen, and on the owner's phone the agent's next tap (Back, a list's first row) landed
-/// on the expanded island and opened Poki. So steps, the start of a run and app switches only
-/// change the compact island and the Lock Screen (the event tag); they never expand it.
+/// In button-confirmation mode the chat also announces meaningful progress away from Poki.
+/// These alerts are silent, coalesced and informational. A batch must stop sending input before
+/// the island expands. All other modes retain the compact-only progress presentation.
 ///
 /// Sending: a state that needs the person (an approval, its answer, a problem, a pairing code, the
 /// end of a run) goes out at once, in order. At most one progress update waits for an in-flight
@@ -48,6 +47,22 @@ final class ActivityController {
     private var budget = UpdateBudget()
     private var worker: Task<Void, Never>?
     private var tail: Task<Void, Never>?
+    var chatUpdatesEnabled: () -> Bool = { false }
+    var outsidePoki: () -> Bool = { UIApplication.shared.applicationState == .background }
+    /// AppModel knows the runner's exact input interval (including identical consecutive steps).
+    var chatInputInFlight: (() -> Bool)?
+    private var sendingInput: Bool { chatInputInFlight?() ?? inStep }
+    var privatePreviewAvailable: () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
+    private var infoTimer: Task<Void, Never>?
+    private var previewExpiry: Task<Void, Never>?
+    private var infoAlerts = ChatAlertWindow()
+    private var lastChatPreview: String?
+    private var foregroundQuestionID: String?
+
+    private var canShowInfo: Bool {
+        state.phase == .working && state.approval == nil && state.question == nil && state.handoff == nil && state.voice == nil
+            && chatUpdatesEnabled() && outsidePoki()
+    }
     private var finishTimer: Task<Void, Never>?
     private var chatOwnsCompletion = false
     private var foldTimer: Task<Void, Never>?
@@ -64,11 +79,16 @@ final class ActivityController {
     private var stateObserver: Task<Void, Never>?
 
     isolated deinit {
+        infoTimer?.cancel()
+        previewExpiry?.cancel()
         contentObserver?.cancel()
         stateObserver?.cancel()
     }
 
     private func clearActivity() {
+        clearChatUpdates()
+        foregroundQuestionID = nil
+        foregroundApprovalID = nil
         worker?.cancel(); worker = nil
         activity = nil
         contentObserver?.cancel()
@@ -271,14 +291,108 @@ final class ActivityController {
         send(alert: nil, critical: true)
     }
 
+    /// Only newly committed assistant prose enters here, never history, tool output or attachments.
+    func publishChatUpdate(_ text: String) {
+        guard canShowInfo, let line = Self.previewLine(text), line != lastChatPreview else { return }
+        lastChatPreview = line
+        offerChatUpdate(privatePreviewAvailable() ? line : String(activity: "Open Poki"))
+        send(alert: nil, critical: false)
+    }
+
+    static func previewLine(_ text: String) -> String? {
+        // Bound work as well as the wire size, even for a single giant combining Character.
+        let prefix = String(decoding: text.utf8.prefix(384), as: UTF8.self)
+        let words = prefix.components(separatedBy: .controlCharacters).joined(separator: " ")
+        let line = words.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !line.isEmpty else { return nil }
+        // The widget marks this private too. Never forward an obvious credential or attachment URL.
+        if DebugRedactor.redact(line) != line || line.range(of: #"(?i)data:|file://|https?://|password|passcode|verification code|one.time|密码|密碼|验证码|驗證碼|\b\d{4,}\b"#, options: .regularExpression) != nil {
+            return String(activity: "Open Poki")
+        }
+        return String(line.prefix(120))
+    }
+
+    static func progressBoundary(_ state: PokiState, after old: PokiState) -> String? {
+        if state.stepCount > old.stepCount {
+            let label = state.failedCount > old.failedCount ? "Failed" : state.previous.flatMap(PokiState.screenAction) ?? "Act on the screen"
+            return "\(state.stepCount) · \(ActivityWords.local(label))"
+        }
+        if let plan = state.plan, plan.current > 0, plan.current <= plan.total,
+           plan.current != old.plan?.current || plan.steps != old.plan?.steps {
+            return String(activity: "Step \(plan.current) of \(plan.total)")
+        }
+        if let batch = state.batchInput, batch.action != old.batchInput?.action || batch.total != old.batchInput?.total {
+            return String(activity: "Step \(batch.action) of \(batch.total)")
+        }
+        return nil
+    }
+
+    private func offerChatUpdate(_ line: String) {
+        guard isRunning else { return } // Do not replay an event after iOS starts another activity.
+        state.chatPreview = line
+        infoAlerts.offer(at: Self.now())
+        // Restore the regular working face after the expanded alert has gone away.
+        previewExpiry?.cancel()
+        let ticket = infoAlerts.ticket
+        previewExpiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(14))
+            guard !Task.isCancelled, let self, self.infoAlerts.ticket == ticket else { return }
+            self.infoAlerts.discard()
+            self.state.chatPreview = nil
+            self.send(alert: nil, critical: false)
+        }
+        armChatAlert()
+    }
+
+    private func clearChatUpdates() {
+        infoTimer?.cancel(); infoTimer = nil
+        previewExpiry?.cancel(); previewExpiry = nil
+        infoAlerts.discard()
+        lastChatPreview = nil
+        state.chatPreview = nil
+    }
+
+    private func armChatAlert() {
+        guard infoTimer == nil, infoAlerts.pending, canShowInfo, !sendingInput, state.batchInput == nil else { return }
+        // The timer belongs to the first event in a burst; newer events never postpone its deadline.
+        let delay = infoAlerts.delay(at: Self.now())
+        infoTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled else { return }
+            guard self.infoAlerts.pending, self.canShowInfo, !self.sendingInput, self.state.batchInput == nil else {
+                self.infoTimer = nil
+                return
+            }
+            // Body is also sent to Apple Watch. Never put the actual message text there.
+            let body = String(activity: "New chat update")
+            let alert = AlertConfiguration(title: "Poki", body: "\(body)", sound: .named("PokiProgress.wav"))
+            guard let content = self.content() else {
+                self.infoAlerts.discard()
+                self.infoTimer = nil
+                return
+            }
+            self.enqueue(content, alert: alert, infoTicket: self.infoAlerts.ticket)
+            await self.tail?.value
+            guard !Task.isCancelled else { return }
+            self.infoTimer = nil
+            if self.infoAlerts.pending { self.armChatAlert() }
+        }
+    }
+
     /// Forces an immediate ActivityKit state refresh when returning to the background on iOS 17 so
     /// SpringBoard replaces any stale or loading Dynamic Island compact snapshot right away.
     func refreshPresentation() {
+        // A previous trip outside Poki is not a reason to alert again.
+        clearChatUpdates()
         let deferred = foregroundApprovalID
+        let deferredQuestion = foregroundQuestionID
         foregroundApprovalID = nil
+        foregroundQuestionID = nil
         guard activity != nil, !state.isQuiet else { return }
         if state.phase == .approval, let ask = state.approval, ask.id == deferred, ask.expires > Date() {
             send(alert: critical(ask.question, ask.lockScreenSummary), critical: true)
+        } else if chatUpdatesEnabled(), state.phase == .question, let question = state.question, question.id == deferredQuestion {
+            send(alert: critical(StatusWord.needsAnswer.text, String(activity: "Open Poki")), critical: true)
         } else {
             send(alert: nil, critical: true)
         }
@@ -290,6 +404,13 @@ final class ActivityController {
         ActivityUpdatePolicy.settle(&state, over: old)
         if state.phase != .working || old.phase != .working { state.batchInput = nil }
         let alert = transition(from: old)
+        if !canShowInfo || old.phase != .working || alert != nil {
+            clearChatUpdates()
+        } else if let line = Self.progressBoundary(state, after: old) {
+            offerChatUpdate(line)
+        } else if infoAlerts.pending {
+            armChatAlert()
+        }
         if state.phase == .working, let app = state.app { keepIcon(app) }
         // No idle activity where iOS's background task stands in: it comes with the work and goes with it.
         let alreadyRunning = activity != nil
@@ -300,7 +421,7 @@ final class ActivityController {
         }
         // Something needs the person and there is no Live Activity to pop up: a banner instead (an
         // approval and a pairing code have their own).
-        if let banner = attention, activity == nil {
+        if let banner = attention, activity == nil, state.question?.choiceToken == nil {
             AttentionNotice.post(title: banner.title, body: banner.body)
         }
         attention = nil
@@ -405,9 +526,20 @@ final class ActivityController {
         }
         // The chat's question: pops up and lights the screen once, as a hand-off does. The run waits
         // for the answer, which is given in the chat (the reminder is a notification, QuestionNotice).
-        if let question = state.question, question.id != old.question?.id {
-            alert = critical(StatusWord.needsAnswer.text, question.text)
-            attention = (StatusWord.needsAnswer.text, question.text)
+        if state.question == nil { foregroundQuestionID = nil }
+        if let question = state.question, state.phase == .question, state.approval == nil, state.handoff == nil,
+           question.id != old.question?.id || old.phase != .question {
+            if chatUpdatesEnabled() {
+                let body = String(activity: "Open Poki")
+                foregroundQuestionID = outsidePoki() ? nil : question.id
+                if foregroundQuestionID == nil {
+                    alert = critical(StatusWord.needsAnswer.text, body)
+                    attention = (StatusWord.needsAnswer.text, body)
+                }
+            } else {
+                alert = critical(StatusWord.needsAnswer.text, question.text)
+                attention = (StatusWord.needsAnswer.text, question.text)
+            }
         }
         // Approval: always pops up and lights the screen.
         if let approval = state.approval, approval.id != old.approval?.id {
@@ -472,6 +604,7 @@ final class ActivityController {
 
     /// The local chat can be waiting for its model after a phone step has finished.
     func setChatOwnsCompletion(_ ownsCompletion: Bool) {
+        clearChatUpdates()
         chatOwnsCompletion = ownsCompletion
         // Handed back without a finish (a stopped task): the quiet wait finishes the run, as before.
         if quietEnds { armFinish() } else { finishTimer?.cancel() }
@@ -518,6 +651,13 @@ final class ActivityController {
         return finish(alert: alert)
     }
 
+    /// A chat-only turn has no tool counter or finish_task result. Keep its final reply on the island.
+    func finishChatReply(_ line: String) -> Bool {
+        guard canShowInfo, isRunning else { return false }
+        let preview = privatePreviewAvailable() ? line : String(activity: "Open Poki")
+        return finish(alert: true, finalChat: preview)
+    }
+
     /// A line for the Live Activity: the first line, cut short. ActivityKit caps the whole state at 4 KB.
     private static func oneLine(_ text: String) -> String {
         String((text.split(whereSeparator: \.isNewline).first ?? "").prefix(80))
@@ -530,8 +670,11 @@ final class ActivityController {
 
     /// True when the finish pop-up went to a Dynamic Island, which already tells the owner the run is over.
     @discardableResult
-    private func finish(alert: Bool) -> Bool {
+    private func finish(alert: Bool, finalChat: String? = nil) -> Bool {
+        let finalPreview = finalChat ?? (canShowInfo && privatePreviewAvailable() ? lastChatPreview : nil)
+        clearChatUpdates()
         state.phase = .done
+        state.chatPreview = finalPreview
         reportOperationActive()
         planFinished = true
         logRun("finished")
@@ -542,7 +685,9 @@ final class ActivityController {
         state.headline = "Finished"
         setEvent(.finished, "Run finished")
         let summary = state.doneLine ?? state.runTime ?? ""
-        let popUp = alert ? ordinary(StatusWord.done.text, summary) : nil
+        let popUp: AlertConfiguration? = !alert ? nil : (finalPreview == nil
+            ? ordinary(StatusWord.done.text, summary)
+            : AlertConfiguration(title: "Poki", body: "\(String(activity: "New chat update"))", sound: .named("PokiProgress.wav")))
         send(alert: popUp, critical: true)
         armFold()
         return popUp != nil && isRunning && Self.hasDynamicIsland()
@@ -624,13 +769,28 @@ final class ActivityController {
     }
 
     /// Updates go out one after another, so an alert is never overtaken by an older update.
-    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?) {
+    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?, infoTicket: UInt64? = nil) {
         guard let content, let activity else { return }
         let previous = tail
         let queued = Date()
         tail = Task {
             await previous?.value
             guard self.activity?.id == activity.id else { return }
+            var content = content
+            if let infoTicket {
+                guard self.canShowInfo, !self.sendingInput, self.state.batchInput == nil,
+                      self.infoAlerts.take(infoTicket, at: Self.now()), let latest = self.content() else { return }
+                self.budget.spend(at: Self.now())
+                content = latest
+            } else if content.state.chatPreview != nil {
+                // A passive update too may have been queued unlocked before the phone was locked.
+                let done = content.state.phase == .done && self.state.phase == .done && content.state.endedAt == self.state.endedAt
+                guard (self.canShowInfo || done), let latest = self.content() else { return }
+                content = latest
+            }
+            if content.state.phase == .question,
+               self.state.phase != .question || self.state.question?.id != content.state.question?.id ||
+               (content.state.question?.choiceToken != nil && self.state.question?.choiceToken != content.state.question?.choiceToken) { return }
             if content.state.phase == .approval,
                self.state.phase != .approval || self.state.approval?.id != content.state.approval?.id ||
                (content.state.approval?.expires ?? .distantPast) <= Date() {
@@ -658,6 +818,12 @@ final class ActivityController {
     /// so an update is never lost to size.
     private static func fittedState(_ original: PokiState) -> PokiState? {
         var state = original
+        // Do not show choices for a shortened question; its missing qualification could change the answer.
+        // If all original words and labels fit, the buttons keep their exact original indices.
+        if state.question?.choices == nil || state.question?.choiceToken == nil {
+            state.question?.choices = nil
+            state.question?.choiceToken = nil
+        }
         if state.phase == .working || state.phase.holdsApproval {
             state.headline = state.operationHeadline
         }
@@ -704,10 +870,8 @@ final class ActivityController {
                 handoff.app = handoff.app.map { shortened($0, to: 80) }
                 state.handoff = handoff
             }
-            if var question = state.question {
-                question.text = shortened(question.text, to: 160)
-                state.question = question
-            }
+            // A question with buttons stays intact until nonessential rich data has been removed.
+            if state.question?.choices == nil, let text = state.question?.text { state.question?.text = shortened(text, to: 160) }
             if !fits() {
                 // Keep the phase, timing and action identities if rich display data is too large.
                 state.approval?.sourceSession = nil
@@ -721,6 +885,13 @@ final class ActivityController {
                 state.result = nil
                 state.task = nil
             }
+        }
+        if !fits(), state.question?.choices != nil {
+            // A label is its exact answer at its original index. Never shorten, filter or reorder
+            // choices to squeeze in buttons. Fall back to answering the unmodified question in chat.
+            state.question?.choices = nil
+            state.question?.choiceToken = nil
+            if let text = state.question?.text { state.question?.text = Self.oneLine(text) }
         }
         if !fits() {
             // Escaping can expand even the shortened strings. Keep actionable identifiers intact.
@@ -739,7 +910,16 @@ final class ActivityController {
     static let questionStaleInterval: TimeInterval = 1800
 
     func content() -> ActivityContent<PokiState>? {
-        guard let state = Self.fittedState(state) else {
+        var snapshot = state
+        if snapshot.chatPreview != nil {
+            snapshot.thumbnailVersion = 0
+            if !privatePreviewAvailable() {
+                snapshot.chatPreview = String(activity: "Open Poki")
+                snapshot.plan = nil
+                snapshot.result = nil; snapshot.task = nil
+            }
+        }
+        guard let state = Self.fittedState(snapshot) else {
             AppLog.shared.add("activity", "Live Activity state exceeds the payload budget")
             return nil
         }
@@ -773,10 +953,43 @@ final class ActivityController {
 /// phase stays until the approval itself ends. (dsh-mobile's AgentLiveActivityUpdatePolicy.)
 enum ActivityUpdatePolicy {
     static func settle(_ incoming: inout PokiState, over current: PokiState) {
+        if incoming.phase == .working, incoming.approval == nil, incoming.handoff == nil, incoming.question != nil {
+            incoming.phase = .question
+            return
+        }
         guard current.phase.holdsApproval, incoming.phase == .working,
               let approval = incoming.approval, approval.id == current.approval?.id else { return }
         incoming.phase = current.phase
         incoming.decision = current.decision
+    }
+}
+
+/// One slot for the newest event. A delayed ActivityKit operation, a foreground refresh or a
+/// question can invalidate a ticket before it reaches the front of the ordered send queue.
+struct ChatAlertWindow {
+    private(set) var ticket: UInt64 = 0
+    private var newest: TimeInterval?
+    private var lastSent = -TimeInterval.infinity
+    var pending: Bool { newest != nil }
+
+    mutating func offer(at now: TimeInterval) {
+        ticket &+= 1
+        newest = now
+    }
+
+    func delay(at now: TimeInterval) -> TimeInterval {
+        max(0.25, lastSent + 6 - now)
+    }
+
+    mutating func discard() { newest = nil }
+
+    mutating func take(_ candidate: UInt64, at now: TimeInterval) -> Bool {
+        guard let newest, candidate == ticket else { return false }
+        guard now - newest <= 12 else { discard(); return false }
+        guard now - lastSent >= 6 else { return false }
+        discard()
+        lastSent = now
+        return true
     }
 }
 
