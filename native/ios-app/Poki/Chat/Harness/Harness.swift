@@ -637,6 +637,36 @@ enum Harness {
         }
     }
 
+    /// Recovery only for an explicit deletion checkpoint in the owner's current caption.
+    /// These matches may open a permission card, never authorize or construct a device action.
+    enum DeletionCheckpoint {
+        private static func matches(_ pattern: String, _ text: String) -> Bool {
+            text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+
+        static func required(by owner: String) -> Bool {
+            let prepareOnly = #"只(?:需|要)?(?:选|選|准备|準備)|(?:不要|别|別|无需|無需)(?:真的?|实际|實際)?[删刪]|\b(?:only|just) (?:select|prepare)|\bnever delete\b"#
+            let informational = #"翻译|翻譯|解释|解釋|\b(?:explain|translate|how (?:do|can|to))\b"#
+            let prohibition = #"\b(?:do not|don't) delete\b"#
+            let conditional = prohibition + #"[^.!?\n]{0,35}\b(?:until|unless) I (?:confirm|approve)\b"#
+            if matches(prepareOnly + "|" + informational, owner) || (matches(prohibition, owner) && !matches(conditional, owner)) { return false }
+            let zhBefore = #"[删刪]除?(?:之|以)?前[，,、\s]*(?:请|請|需要?|务必|務必|必须|必須|要|得|先|再|跟我|向我|让我|讓我|与我|與我|和我|找我|由我|进行|進行|\s)*(?:确认|確認|询问我|詢問我|问我|問我)"#
+            let zhAfter = #"(?:我(?:确认|確認|同意)|(?:跟我|向我|让我|讓我|和我|先)(?:确认|確認))(?:后|後|以后|以後|了)?[，,\s]*(?:才|再)(?:执行|執行)?[删刪]"#
+            let enBefore = #"\b(?:ask(?: me)?|(?:get|wait for) my (?:permission|confirmation|approval)|confirm(?: with me)?)\s+(?:first\s+)?before (?:you )?(?:delet(?:e|ing)|remov(?:e|ing))\b"#
+            return [zhBefore, zhAfter, enBefore, conditional].contains { matches($0, owner) }
+        }
+
+        static func asksToProceed(_ text: String) -> Bool {
+            // No arbitrary words between permission and operation: a missing target is not a yes/no.
+            let quote = #"[\s:：‘’“”\"'「『]*"#
+            let operation = #"(?:[删刪](?:除|掉|吧)|\b(?:delete|deleting|deletion|remove|removing|removal)\b)"#
+            let reply = #"(?:回[复覆]|回我|回一句|说一声|說一聲|\b(?:reply|say)\b)(?:我|一句|一个|一個|个|個)?"# + quote + operation
+            let zh = #"(?:(?:请|請)(?:你|您)?(?:确认|確認)(?:是否)?|(?:你|您)(?:确认|確認)(?:后|後)(?:我)?(?:才|再)?|(?:可以|是否|要)(?:让我|讓我|我)?(?:现在|現在)?)(?:点击|點擊|点|點|执行|執行)?"# + quote + operation
+            let en = #"\b(?:please confirm (?:before I |that I (?:may|can|should) |the )?|(?:may|can|should|shall) I (?:now )?|(?:once you confirm|with your permission)[, ]+I(?: will|'ll) )"# + operation
+            return [reply, zh, en].contains { matches($0, text) }
+        }
+    }
+
     nonisolated static let confirmationName = "request_confirmation"
     static let requestConfirmation = ToolSpec(
         name: confirmationName,

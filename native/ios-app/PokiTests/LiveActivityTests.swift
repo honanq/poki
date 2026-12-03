@@ -439,10 +439,12 @@ final class LiveActivityTests: XCTestCase {
         controller.reportBatchInput(action: 1, total: 3, nestedStep: 1)
         let initial = try await delivered { $0.batchInput?.nestedStep == 1 }
         XCTAssertTrue(initial.face.content.hasPrefix("1/3 ↳1"))
+        XCTAssertEqual(initial.face.compact, .text("↳1", .accent))
         // Many acknowledgements of this same outer action; the latest is delivered before toolFinished.
         for index in 2...30 { controller.reportBatchInput(action: 1, total: 3, nestedStep: index) }
         let advanced = try await delivered { $0.batchInput?.nestedStep == 30 }
         XCTAssertTrue(advanced.face.content.hasPrefix("1/3 ↳30"))
+        XCTAssertEqual(advanced.face.compact, .text("↳30", .accent))
         XCTAssertEqual(advanced.stepCount, 0)
         XCTAssertEqual(advanced.plan?.current, 1)
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(advanced), as: UTF8.self).contains("private"))

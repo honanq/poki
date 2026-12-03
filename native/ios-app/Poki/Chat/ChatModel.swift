@@ -339,6 +339,11 @@ final class ChatModel {
     private var toolCalls = 0
     private var taskCalls: [CallRecord] = []
     private var taskResult: TaskResult?
+    /// UI/completion checkpoint only; never consulted by the device or connector action dispatcher.
+    private enum DeletionConsent { case needed, asked, allowed, declined }
+    private var deletionConsent: DeletionConsent?
+    private var deletionApprovalID: String?
+    private var postConsentInput = false
     private var messageScroll: MessageScroll?
     private var countedScrollReplyQuestion: String?
     private var pendingCountedScroll: (requestID: UUID, progress: MessageScroll)?
@@ -900,7 +905,9 @@ final class ChatModel {
             let completed = await run(client, instructions: instructions, delivered: prepared.you.id, token: token)
             let current = runToken == token
             finishTaskSaves(completed: completed, stopped: stopAsked || countedScrollReplyQuestion != nil, token: token)
-            if current { finishPlan(stopped: stopAsked) }
+            let unfinishedDeletion = current && deletionConsent != nil && taskResult?.success != true
+            if current { finishPlan(stopped: stopAsked || unfinishedDeletion) }
+            if unfinishedDeletion { app.chatTaskStopped() }
             // The direct engine does not say when its task ends: the quiet wait finishes the run.
             if !current || app.drivesDuoCompanion { app.finishTask(localTask: localTask) } else {
                 let latest = entries.last.flatMap { entry -> String? in
@@ -1001,7 +1008,10 @@ final class ChatModel {
                                          includeAskUser: includeAskUser,
                                          rendersCards: rendersCards,
                                          resultCardMode: resultCardMode,
-                                         timing: timing) { [weak self] text in
+                                         timing: timing, checkCompletion: { [weak self] texts in
+                guard let self, self.runToken == token else { return Self.noDeletionPermission }
+                return await self.checkDeletionCompletion(texts.joined(separator: "\n"))
+            }) { [weak self] text in
                 guard let self, self.runToken == token else { return }
                 self.markDelivered(prepared.you.id)
                 self.awaitingModel = false
@@ -1166,6 +1176,10 @@ final class ChatModel {
     private func began(_ engine: String, _ provider: ModelProvider, _ model: String, task: String,
                        countedScroll: MessageScroll?, isRetry: Bool, splitViewSession: String? = nil) async {
         taskStart = Date(); toolCalls = 0; taskResult = nil; taskText = task
+        deletionApprovalID = nil
+        postConsentInput = false
+        deletionConsent = kind == .poki && taskAsks && !usesSplitView && app.approvalMode == .confirm
+            && Harness.DeletionCheckpoint.required(by: task) ? .needed : nil
         countedScrollReplyQuestion = nil
         pendingCountedScroll = nil
         messageScroll = countedScroll
@@ -1377,10 +1391,11 @@ final class ChatModel {
                 add(.note(.problem(words)))
             }
         }
-        finishPlan(stopped: stopped || waitingForReply)
-        if stopped {
+        let unfinishedDeletion = deletionConsent != nil && taskResult?.success != true
+        finishPlan(stopped: stopped || waitingForReply || unfinishedDeletion)
+        if stopped || unfinishedDeletion {
             app.chatTaskStopped()
-            if !usesSplitView { app.finishTask(switching: outcome != .authorizationDeclined, localTask: localTask) }
+            if !usesSplitView { app.finishTask(switching: !unfinishedDeletion && outcome != .authorizationDeclined, localTask: localTask) }
             else if let localTask { app.clearTaskScreenshots(localTask: localTask) }
         } else {
             // A finished run on the Live Activity says what it came to: finish_task's summary when the
@@ -1499,6 +1514,17 @@ final class ChatModel {
             }
             if stopped { client.forgetUnansweredQuestion(); return false }
             markDelivered(youID)
+            if case .done = turn.ending,
+               let answer = await checkDeletionCompletion(turn.texts.joined(separator: "\n")) {
+                guard !stopped else { return false }
+                guard !answer.isError else {
+                    stopAsked = true
+                    ended(.authorizationDeclined, delivered: youID)
+                    return false
+                }
+                client.say(answer.text)
+                continue
+            }
             if messageScroll == nil { for text in turn.texts { add(.poki(text)) } }
             switch turn.ending {
             case .tools:
@@ -1549,6 +1575,30 @@ final class ChatModel {
         let counted = finishMessageScroll(.overTurns)
         add(.poki(counted ?? AppLocalization.text(LocalizedStringResource("I stopped after \(Self.maxTurns) steps. Tell me how to go on."))))
         return false
+    }
+
+    private static var noDeletionPermission: PokiCore.ToolAnswer {
+        PokiCore.ToolAnswer(text: "No further permission was granted. Stop; no action was sent.", jpeg: nil,
+                            isError: true, automationAuthorizationDeclined: true)
+    }
+
+    /// nil accepts the terminal reply. A returned answer comes from this task's native checkpoint,
+    /// never from parsing Allow/Yes in assistant text, a notification reply, or a chat choice.
+    private func checkDeletionCompletion(_ text: String) async -> PokiCore.ToolAnswer? {
+        guard let deletionConsent else { return nil }
+        if Harness.DeletionCheckpoint.asksToProceed(text) { return await recoverDeletionPermission() }
+        if taskResult?.success == false { return nil }
+        // An owner's Allow only unblocks the model. Its prose is not an input receipt or an outcome.
+        if deletionConsent == .allowed, postConsentInput, taskResult?.success == true { return nil }
+        return Self.noDeletionPermission // Vague or unverified: no prompt, no continuation, no success.
+    }
+
+    private func recoverDeletionPermission() async -> PokiCore.ToolAnswer {
+        guard deletionConsent == .needed else { return Self.noDeletionPermission }
+        let answer = await perform(ToolCall(id: UUID().uuidString, name: Harness.confirmationName,
+                                            arguments: #"{"operation":"delete"}"#))
+        guard !answer.isError else { return Self.noDeletionPermission }
+        return PokiCore.ToolAnswer(text: "Poki runtime (not an owner message): \(answer.text) Recheck the selected target against the original request. If uncertain, stop. Report only the verified outcome.", jpeg: nil, isError: false)
     }
 
     /// The phone's tools go to PokiCore, while the chat handles task state here.
@@ -1653,10 +1703,17 @@ final class ChatModel {
                   let raw = args["operation"] as? String, let operation = Harness.ConfirmationOperation(rawValue: raw) else {
                 return PokiCore.ToolAnswer(text: "No permission: confirmation is unavailable or the operation is invalid. Nothing was authorized.", jpeg: nil, isError: true)
             }
-            let allowed = await app.confirmChatStep(operation, localTask: localTask)
+            let checkpoint = operation == .delete && deletionConsent != nil
+            if checkpoint {
+                guard deletionConsent == .needed else { return Self.noDeletionPermission }
+                deletionConsent = .asked
+            }
+            let allowed = await app.confirmChatStep(operation, localTask: localTask, pendingDeletion: checkpoint)
             guard allowed, sessionID == session, runToken == taskToken, !stopAsked, !Task.isCancelled else {
+                if checkpoint, runToken == taskToken { deletionConsent = .declined }
                 return PokiCore.ToolAnswer(text: "Permission not granted. Stop; no action was sent.", jpeg: nil, isError: true)
             }
+            if checkpoint { deletionConsent = .allowed }
             return PokiCore.ToolAnswer(text: "The owner allowed you to continue with this operation. No action was sent; device and connector approvals still apply.", jpeg: nil, isError: false)
         case "ask_user":
             guard taskAsks else {
@@ -1693,6 +1750,17 @@ final class ChatModel {
         case "finish_task":
             guard var result = try? JSONDecoder().decode(TaskResult.self, from: Data(call.arguments.utf8)) else {
                 return PokiCore.ToolAnswer(text: Harness.invalidResult, jpeg: nil, isError: true)
+            }
+            if let deletionConsent {
+                let words = ([result.summary] + result.details.map(\.value)).joined(separator: "\n")
+                if Harness.DeletionCheckpoint.asksToProceed(words) { return await recoverDeletionPermission() }
+                if result.success, deletionConsent == .allowed && !postConsentInput {
+                    return Self.noDeletionPermission
+                }
+                if result.success, deletionConsent != .allowed {
+                    // A bland finish_task can be followed by the actual permission question in the final text.
+                    return PokiCore.ToolAnswer(text: "Result not recorded: the owner's deletion checkpoint is still unmet. Report the blocker or the permission you need. Preparation alone is not completion.", jpeg: nil, isError: true)
+                }
             }
             if var scroll = messageScroll {
                 if result.success && !scroll.verifiedTarget(in: messageScreen, pane: messagePane) {
@@ -1791,16 +1859,20 @@ final class ChatModel {
             } else {
                 phoneArguments = call.arguments
             }
+            var consentedTapAcknowledged = false
             let response = await app.runTool(call.name, arguments: phoneArguments, localSession: splitViewSession,
                                              expectedApps: expectedSplitViewApps, localTask: localTask,
                                              offeredMemoryIDs: Set(offeredMemories.map(\.id))) { [weak self, notesByAction] index, step, skill in
                 guard let self, self.runToken == taskToken, !self.stopAsked, notesByAction.indices.contains(index) else { return }
+                if self.deletionConsent == .allowed, actions[index]["tap"] != nil { consentedTapAcknowledged = true }
                 self.app.chatBatchInput(index: index, total: notesByAction.count, nestedStep: step)
                 let action = notesByAction[index]
                 let ids = step.map { action.steps[$0] ?? [] } ?? action.direct
                 self.recordMemoryUse(ids, skill: skill)
             }
             guard taskToken == runToken else { return response }
+            if !response.isError, !response.waitingForOwner, consentedTapAcknowledged { postConsentInput = true }
+            if deletionConsent == .declined { return Self.noDeletionPermission }
             messageScreen = response.isError || response.waitingForOwner ? nil : response.numberedScreen
             messagePane = response.splitView?.side ?? lastSplitViewSide
             if call.name == "do", !scrolls.isEmpty || (messageScroll?.started == true && !actions.isEmpty) {
@@ -2037,6 +2109,11 @@ final class ChatModel {
                 steps[i].state = failed ? .failed : waiting ? .current : .done
             }
         case .approvalRequested(let approval):
+            // A real, separately guarded local `do` may have presented its own deletion approval first.
+            if deletionConsent == .needed, phoneStepUnderWay, approval.session == nil, approval.sourceSession == nil,
+               app.approvalMode == .confirm, approval.reason.hasPrefix("deleting (") {
+                deletionApprovalID = approval.id
+            }
             updatePlan { steps in
                 if let i = steps.lastIndex(where: { $0.state == .current }) {
                     steps[i].state = .waiting
@@ -2053,6 +2130,10 @@ final class ChatModel {
                                  byModel: route != .owner, state: .asking)
             setNote(.approval(asked!))
         case .approvalEnded(let id, let approved):
+            if deletionApprovalID == id {
+                deletionApprovalID = nil
+                deletionConsent = approved == true && !ApprovalClassifier.modelAnswered(id) ? .allowed : .declined
+            }
             updatePlan { steps in
                 for i in steps.indices where steps[i].state == .waiting { steps[i].state = approved == true ? .current : .failed }
             }

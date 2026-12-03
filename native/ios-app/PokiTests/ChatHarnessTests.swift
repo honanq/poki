@@ -2699,6 +2699,77 @@ final class ChatHarnessTests: XCTestCase {
         return fn["description"] as? String
     }
 
+    private static let checkpointOwner = "选中那一项，删除前需要确认。"
+    private static let checkpointReply = "已经选中，但还没有删除。你回复“删吧”，我再点删除。"
+
+    func testDeletionCheckpointIsExplicitAndOperationSpecific() {
+        let gate = Harness.DeletionCheckpoint.self
+        for owner in [Self.checkpointOwner, "帮我删除信息里面收件箱那条信息删除前需要确认你先选择好", "Select the item. Ask me before deleting it."] {
+            XCTAssertTrue(gate.required(by: owner), owner)
+        }
+        for owner in ["只选中，不要删除。", "只要选中，删除前需要确认。", "Just prepare the item; do not delete it.",
+                      "Confirm before sending. Select an item to delete.", "Translate: ask me before deleting it."] {
+            XCTAssertFalse(gate.required(by: owner), owner)
+        }
+        for reply in [Self.checkpointReply, "那条已经选好了，停在删除前没点。你回一句\"删吧\"，Poki 就点下去。", "Selected. Reply ‘delete’ when ready.", "Please confirm before I delete it."] {
+            XCTAssertTrue(gate.asksToProceed(reply), reply)
+        }
+        for reply in ["要继续吗？", "确认哪个联系人？", "Should I send the message?", "Please confirm which item to delete.",
+                      "Not deleted. Please confirm the recipient for the email.", "Already deleted."] {
+            XCTAssertFalse(gate.asksToProceed(reply), reply)
+        }
+    }
+
+    func testUnfinishedDeletionWaitsInSamePiTaskWithoutDispatchingAnAction() async throws {
+        let defaults = UserDefaults.standard
+        let mode = defaults.object(forKey: ApprovalClassifier.modeKey)
+        defaults.set(ApprovalClassifier.Mode.confirm.rawValue, forKey: ApprovalClassifier.modeKey)
+        defer { defaults.set(mode, forKey: ApprovalClassifier.modeKey) }
+        enum Ending: CaseIterable { case allow, deny, stop }
+        for ending in Ending.allCases {
+            // No device tools are in the script, even after Allow. A permission ticket is not an action.
+            let finish = FakeCompletions.tool("finish_task", ["success": true, "summary": ending == .deny ? Self.checkpointReply : "已选中。"])
+            var replies = [finish]
+            if ending != .deny { replies.append(FakeCompletions.text(Self.checkpointReply)) }
+            let before = replies.count
+            replies.append(FakeCompletions.tool("finish_task", ["success": false, "summary": "无法核实目标；未执行。 "]))
+            replies.append(FakeCompletions.text("未执行。"))
+            let server = try FakeCompletions(replies: replies)
+            let automation = FakeAutomation()
+            let chat = chat(on: server, automation: automation, kind: .poki)
+            let model = try XCTUnwrap(app)
+            chat.newConversation()
+            defer {
+                if chat.running { chat.stop() }; model.stopSession()
+                SessionStore.shared.delete(chat.sessionID)
+            }
+            chat.send(Self.checkpointOwner)
+            try await until(10) { !model.approvals.isEmpty || !chat.running }
+            let approval = try XCTUnwrap(model.approvals.first)
+            XCTAssertTrue(approval.id.hasPrefix("confirmation-"))
+            XCTAssertFalse(approval.summary.contains(Self.checkpointReply))
+            XCTAssertNil(chat.waitingQuestion)
+            XCTAssertTrue(chat.running)
+            XCTAssertEqual(server.requests.count, before)
+            XCTAssertFalse(chat.entries.contains { $0.succeeded == true || $0.ended != nil })
+            // Plain chat/choice text cannot answer an approval.
+            chat.answer("删吧", picked: false)
+            XCTAssertEqual(model.approvals.first?.id, approval.id)
+            switch ending {
+            case .allow: _ = try await ApproveActionIntent(approvalID: approval.id).perform()
+            case .deny: _ = try await DenyActionIntent(approvalID: approval.id).perform()
+            case .stop: chat.stop()
+            }
+            try await until(10) { !chat.running && model.approvals.isEmpty }
+            XCTAssertFalse(chat.running)
+            XCTAssertTrue(model.approvals.isEmpty)
+            XCTAssertEqual(server.requests.count, ending == .allow ? before + 2 : before)
+            XCTAssertFalse(chat.entries.contains { $0.succeeded == true })
+            XCTAssertEqual(chat.calls.filter { $0.name == Harness.confirmationName }.count, 1)
+            XCTAssertFalse(chat.calls.contains { $0.name == "do" })
+        }
+    }
+
     func testModelPermissionWaitsOnNativeButtonsAndNotOnChat() async throws {
         let defaults = UserDefaults.standard
         let mode = defaults.object(forKey: ApprovalClassifier.modeKey)

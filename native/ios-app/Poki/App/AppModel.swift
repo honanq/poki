@@ -285,6 +285,7 @@ final class AppModel {
     private var eventsTask: Task<Void, Never>?
     private var handoffTimer: Timer?
     @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+    @ObservationIgnored private var backgroundEntryObserver: NSObjectProtocol?
     private var sessionStartTask: Task<Void, Never>?
     private(set) var sessionStarting = false
     private var pendingPrepareForTask = false
@@ -496,6 +497,9 @@ final class AppModel {
         self.pairer = pairer
         // inFront starts true before the first scene callback, including a background launch.
         self.activity.canStart = { [weak self] in self?.inFront == true && UIApplication.shared.applicationState == .active }
+        self.activity.outsidePoki = { [weak self] in
+            self?.inFront == false || UIApplication.shared.applicationState == .background
+        }
         self.activity.chatUpdatesEnabled = { [weak self] in
             guard let self else { return false }
             return self.approvalMode == .confirm && self.ownerChatFeed
@@ -628,6 +632,9 @@ final class AppModel {
             identity.secrets.first { $0.hash == hash }.map { $0.named ? $0.name : ($0.agent ?? $0.name) }
         }
         if resolvedStorage.defaults.string(forKey: "pokiSample") != nil { loadSample() }
+        backgroundEntryObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.wentToBackground() }
+        }
         terminationObserver = NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.appWillTerminate() }
         }
@@ -646,6 +653,7 @@ final class AppModel {
         idleTimer?.invalidate()
         handoffTimer?.invalidate()
         if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
+        if let backgroundEntryObserver { NotificationCenter.default.removeObserver(backgroundEntryObserver) }
     }
 
     private var canAutoUnlock: Bool {
@@ -992,6 +1000,7 @@ final class AppModel {
     /// Poki came to the front: turn on again if it was on, check the loopback live, and finish a
     /// setup step the person just did in Settings.
     func becameActive() {
+        if !inFront { activity.presentationBecameActive() }
         inFront = true
         guard signer.installFinish == .idle else { return }
         InProcessWDA.gate.withLock { $0.inFront = true }
@@ -1069,6 +1078,7 @@ final class AppModel {
 
     /// The agent runner and Screen History need to hear when the local connection changes.
     func wentToBackground() {
+        guard inFront else { return } // UIKit and SwiftUI can both report this transition.
         inFront = false
         cancelLiveActivityReturn()
         InProcessWDA.gate.withLock { $0.inFront = false }
@@ -1077,8 +1087,11 @@ final class AppModel {
         // Push an immediate refresh when leaving Poki while a Live Activity is active so iOS 17
         // SpringBoard re-materializes the compact island cleanly instead of leaving a loading spinner.
         if activity.isRunning { activity.refreshPresentation() }
-        if let token = pendingChoice?.token, let q = activity.state.question, q.choiceToken == token {
-            scheduleChoiceNotice(text: q.text, token: token, labels: q.choices)
+        if let q = activity.state.question, activity.state.phase == .question {
+            let token = pendingChoice?.token
+            let actionable = token != nil && q.choiceToken == token
+            let text = actionable ? q.text : String(activity: "Answer in Poki")
+            scheduleChoiceNotice(text: text, token: actionable ? token : nil, labels: actionable ? q.choices : nil)
         }
         sessionOn || HistoryCapture.isEnabled ? loopback.resume(every: 6) : loopback.pause()
         if pairingUnderWay { log.add("pairing", "Poki in the background while pairing; keep-alive \(pairingKeepAlive.isOn ? "playing" : "off")") }
@@ -2419,36 +2432,21 @@ final class AppModel {
         activity.clearThumbnail()
         activitySplitViewSession = splitViewSession
         activity.setChatOwnsCompletion(true)
+        guard !Task.isCancelled else { return }
+        // Request while the scene is active, before any companion/runner await can switch applications.
+        activity.update { state in
+            state.plan = nil
+            guard state.approval == nil, state.handoff == nil, state.question == nil, state.phase == .idle || state.phase.isRunOutcome else { return }
+            state.phase = .working
+            state.headline = "Thinking"
+            state.since = Date()
+        }
+        if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
         if drivesDuoCompanion {
             prepareForTask()
             if let sessionStartTask { await sessionStartTask.value }
             let bound = sessionOn && !Task.isCancelled ? await core.bindCompanionTarget() : false
             log.add("runner", bound ? "Duo companion bound before the model started" : "Duo companion could not be bound at task start")
-        }
-        guard !Task.isCancelled else { return }
-        // The owner sees that Poki took the task: the Live Activity (started here, while
-        // Poki is in front) and iOS's background line say so before the model's first answer.
-        if sessionOn {
-            activity.update { state in
-                state.plan = nil
-                guard state.approval == nil, state.handoff == nil, state.question == nil, state.phase == .idle || state.phase.isRunOutcome else { return }
-                state.phase = .working
-                state.headline = "Thinking"
-                state.since = Date()
-            }
-            if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
-        } else {
-            // Even before sessionOn finishes turning on (e.g. jailbreak chat task starting while
-            // Poki is in the foreground), start the Live Activity now because iOS forbids starting
-            // it once the automation jumps into another app.
-            activity.update { state in
-                state.plan = nil
-                guard state.approval == nil, state.handoff == nil, state.question == nil, state.phase == .idle || state.phase.isRunOutcome else { return }
-                state.phase = .working
-                state.headline = "Thinking"
-                state.since = Date()
-            }
-            if !activity.isRunning, inFront { activity.start(deviceName: deviceName) }
         }
     }
 
@@ -2743,9 +2741,11 @@ final class AppModel {
         }
     }
 
-    func confirmChatStep(_ operation: Harness.ConfirmationOperation, localTask: String) async -> Bool {
+    func confirmChatStep(_ operation: Harness.ConfirmationOperation, localTask: String, pendingDeletion: Bool = false) async -> Bool {
         guard approvalMode == .confirm else { return false }
-        return await core.confirmChatStep(summary: operation.label, localTask: localTask, waiting: VoiceModel.approvalWait)
+        let summary = operation == .delete && pendingDeletion
+            ? String(activity: "Waiting for your confirmation. Nothing has been deleted.") : operation.label
+        return await core.confirmChatStep(summary: summary, localTask: localTask, waiting: VoiceModel.approvalWait)
     }
 
     /// A connector's step (Settings › Connectors) asks with the same approval as a step on the phone.

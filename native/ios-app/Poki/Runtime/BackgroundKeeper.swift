@@ -129,13 +129,13 @@ final class BackgroundKeeper: NSObject, CLLocationManagerDelegate {
     private var interruption: NSObjectProtocol?
 
     private func startAudio() {
-        do { try audio.start(); setAudioLost(false) } catch { setAudioLost(true) }
+        do { try audio.start(); setAudioLost(!audio.isOn) } catch { setAudioLost(true) }
     }
 
     private func setAudioLost(_ lost: Bool) {
         guard lost != audioLost else { return }
         audioLost = lost
-        AppLog.shared.add("background", lost ? "silent audio stopped: location keeps Poki running until it is back" : "silent audio back: location off")
+        AppLog.shared.add("background", lost ? "audio stopped; location fallback authorized=\(always)" : "audio playing")
         if lost { startLocation() } else if !pairingHold { stopLocation() }
     }
 

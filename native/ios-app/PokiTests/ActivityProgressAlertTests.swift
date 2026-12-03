@@ -8,6 +8,7 @@ final class ActivityProgressAlertTests: XCTestCase {
     func testNewerEventWinsAndTheBurstHasAFixedDeadline() {
         var slot = ChatAlertWindow()
         slot.offer(at: 10)
+        XCTAssertEqual(slot.delay(at: 10), 0, "The first safe callback does not have to wait for a timer")
         let old = slot.ticket
         slot.offer(at: 10.1)
         XCTAssertFalse(slot.take(old, at: 10.3))
@@ -83,6 +84,38 @@ final class ActivityProgressAlertTests: XCTestCase {
         activity.update { $0.thumbnailVersion += 1 }
         activity.publishChatUpdate("Mode off")
         XCTAssertNil(activity.state.chatPreview)
+    }
+
+    func testCallbackPublishesLatestStepWithoutReturningToForeground() async throws {
+        let controller = ActivityController()
+        var clock: TimeInterval = 100
+        var background = false
+        controller.uptime = { clock }; controller.outsidePoki = { background }
+        controller.chatUpdatesEnabled = { true }
+        controller.setChatOwnsCompletion(true)
+        controller.update { $0.phase = .working; $0.headline = "Thinking" }
+        let name = UUID().uuidString
+        controller.start(deviceName: name)
+        defer { controller.end(dismissalPolicy: .immediate) }
+        guard let system = Activity<PokiActivityAttributes>.activities.first(where: { $0.attributes.deviceName == name }) else {
+            throw XCTSkip("An enabled Live Activity on the test device is required")
+        }
+        background = true
+        controller.refreshPresentation()
+        controller.refreshPresentation()
+        await controller.tail?.value
+        for step in 1...3 {
+            clock += 10
+            controller.record(step: "Tap", ok: true)
+            await controller.tail?.value
+            XCTAssertEqual(system.content.state.stepCount, step)
+        }
+        controller.update { state in
+            state.phase = .approval
+            state.approval = .init(id: "checkpoint", app: "Poki", summary: "Delete", reason: "deleting", expires: .now.addingTimeInterval(60))
+        }
+        await controller.tail?.value
+        XCTAssertEqual(system.content.state.approval?.id, "checkpoint")
     }
 
     func testChoiceFitterPreservesEntireOrderedSetOrFallsBackToChat() throws {

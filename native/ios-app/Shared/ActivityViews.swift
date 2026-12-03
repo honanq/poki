@@ -455,7 +455,7 @@ struct CompactTrailing: View {
             Text(verbatim: "✓\(completed)").font(theme.narrowCount.monospacedDigit()).foregroundStyle(palette.accent)
                 .lineLimit(1).minimumScaleFactor(0.65)
                 .frame(maxWidth: 26).frame(width: side, height: side)
-        case .text(let count, _) where count.contains("/") && count.count <= 5:
+        case .text(let count, _) where (count.contains("/") || count.hasPrefix("↳")) && count.count <= 5:
             Text(count).font(theme.narrowCount).foregroundStyle(palette.text)
                 .lineLimit(1).minimumScaleFactor(0.75)
                 .frame(maxWidth: 26).frame(width: side, height: side)

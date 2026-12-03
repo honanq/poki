@@ -357,7 +357,8 @@ final class PiLoop {
              includeAskUser: Bool = false,
              rendersCards: Bool = true,
              resultCardMode: Harness.ResultCardMode = .all,
-             timing: ChatStepTiming? = nil, onText: @escaping @MainActor (String) -> Void) async -> Outcome {
+             timing: ChatStepTiming? = nil, checkCompletion: (@MainActor ([String]) async -> PokiCore.ToolAnswer?)? = nil,
+             onText: @escaping @MainActor (String) -> Void) async -> Outcome {
         gate.reset()
         stall.reset()
         toolPolicy.set(includeMemoryAttribution: includeMemoryAttribution,
@@ -400,7 +401,9 @@ final class PiLoop {
                 }
                 if !texts.isEmpty { timing?.firstOutput(.text, boundary: "message_end") }
                 timing?.record("model_complete", "stop=\(reply.stopReason.rawValue)")
-                if !texts.isEmpty { await MainActor.run { texts.forEach(onText) } }
+                if !texts.isEmpty, checkCompletion == nil || reply.stopReason != .stop {
+                    await MainActor.run { texts.forEach(onText) }
+                }
             default: break
             }
         }
@@ -408,6 +411,25 @@ final class PiLoop {
         do {
             try await ChatStepTiming.$current.withValue(timing) {
                 try await agent.prompt(text, images: images.map { ImageContent(data: $0.base64EncodedString(), mimeType: "image/jpeg") })
+                // A provider's tool-free stop is not necessarily the end of the owner's task.
+                // Keep the transcript, token, tool policy and original turn budget for the continuation.
+                while let checkCompletion, !gate.stopped, failure.value == nil,
+                      case .assistant(let last)? = agent.messages.last, last.stopReason == .stop {
+                    let texts = last.content.compactMap { block -> String? in
+                        guard case .text(let part) = block else { return nil }
+                        let text = part.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return text.isEmpty ? nil : text
+                    }
+                    guard let answer = await checkCompletion(texts) else {
+                        if !gate.stopped { texts.forEach(onText) }
+                        break
+                    }
+                    guard !answer.isError, !gate.stopped, !Task.isCancelled else {
+                        gate.end(.authorizationDeclined)
+                        break
+                    }
+                    try await agent.prompt(answer.text)
+                }
             }
         } catch {
             failure.set(error.localizedDescription)

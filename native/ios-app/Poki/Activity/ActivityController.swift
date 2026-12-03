@@ -46,7 +46,8 @@ final class ActivityController {
     private var lastAlert = Date.distantPast
     private var budget = UpdateBudget()
     private var worker: Task<Void, Never>?
-    private var tail: Task<Void, Never>?
+    private(set) var tail: Task<Void, Never>?
+    var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var chatUpdatesEnabled: () -> Bool = { false }
     var outsidePoki: () -> Bool = { UIApplication.shared.applicationState == .background }
     /// AppModel knows the runner's exact input interval (including identical consecutive steps).
@@ -54,6 +55,14 @@ final class ActivityController {
     private var sendingInput: Bool { chatInputInFlight?() ?? inStep }
     var privatePreviewAvailable: () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
     private var infoTimer: Task<Void, Never>?
+    private var queuedInfo: UInt64?
+    private var progressGeneration: UInt64 = 0
+    private var progressQueued = false
+    private var lastTrace = [String: String]()
+    private var handedOff = false
+    private var submissionTask = UIBackgroundTaskIdentifier.invalid
+    private var submissionLimit: Task<Void, Never>?
+    private var submissionGeneration: UInt64 = 0
     private var previewExpiry: Task<Void, Never>?
     private var infoAlerts = ChatAlertWindow()
     private var lastChatPreview: String?
@@ -79,6 +88,8 @@ final class ActivityController {
     private var stateObserver: Task<Void, Never>?
 
     isolated deinit {
+        submissionLimit?.cancel()
+        if submissionTask != .invalid { UIApplication.shared.endBackgroundTask(submissionTask) }
         infoTimer?.cancel()
         previewExpiry?.cancel()
         contentObserver?.cancel()
@@ -86,10 +97,12 @@ final class ActivityController {
     }
 
     private func clearActivity() {
+        endSubmissionWindow()
         clearChatUpdates()
         foregroundQuestionID = nil
         foregroundApprovalID = nil
         worker?.cancel(); worker = nil
+        progressGeneration &+= 1; progressQueued = false
         activity = nil
         contentObserver?.cancel()
         contentObserver = nil
@@ -188,11 +201,13 @@ final class ActivityController {
         if state.isQuiet, hidesWhenIdle() { lastError = nil; return }
         guard enabled else { lastError = "Live Activities are off for Poki (Settings > Poki > Live Activities)."; return }
         guard let content = content() else { return }
+        trace("offered:request", content.state)
         // A Live Activity left from an earlier run of the app is replaced.
         for old in Activity<PokiActivityAttributes>.activities { Task { await old.end(nil, dismissalPolicy: .immediate) } }
         do {
             let started = try Activity.request(attributes: PokiActivityAttributes(deviceName: deviceName), content: content, pushType: nil)
             activity = started
+            trace("delivered:request-returned", content.state)
             // Ending the previous ID keeps its own captured tail. It must not block this ID's updates.
             tail = nil
             budget = UpdateBudget()
@@ -202,6 +217,7 @@ final class ActivityController {
                     guard !Task.isCancelled, let self, self.activity?.id == started.id else { return }
                     self.tally.reported += 1
                     self.held = (content.state.phase, content.state.stepCount)
+                    self.trace("reported", content.state)
                 }
             }
             // Dismissed by the person (swiped away) or ended by iOS: start again next time.
@@ -330,7 +346,8 @@ final class ActivityController {
     private func offerChatUpdate(_ line: String) {
         guard isRunning else { return } // Do not replay an event after iOS starts another activity.
         state.chatPreview = line
-        infoAlerts.offer(at: Self.now())
+        infoAlerts.offer(at: uptime())
+        trace("offered:chat-alert", state)
         // Restore the regular working face after the expanded alert has gone away.
         previewExpiry?.cancel()
         let ticket = infoAlerts.ticket
@@ -346,6 +363,7 @@ final class ActivityController {
 
     private func clearChatUpdates() {
         infoTimer?.cancel(); infoTimer = nil
+        queuedInfo = nil
         previewExpiry?.cancel(); previewExpiry = nil
         infoAlerts.discard()
         lastChatPreview = nil
@@ -353,48 +371,85 @@ final class ActivityController {
     }
 
     private func armChatAlert() {
-        guard infoTimer == nil, infoAlerts.pending, canShowInfo, !sendingInput, state.batchInput == nil else { return }
-        // The timer belongs to the first event in a burst; newer events never postpone its deadline.
-        let delay = infoAlerts.delay(at: Self.now())
-        infoTimer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard let self, !Task.isCancelled else { return }
-            guard self.infoAlerts.pending, self.canShowInfo, !self.sendingInput, self.state.batchInput == nil else {
+        guard queuedInfo == nil, infoAlerts.pending, canShowInfo else { return }
+        guard !sendingInput, state.batchInput == nil else { trace("held:input", state); return }
+        let delay = infoAlerts.delay(at: uptime())
+        if delay > 0 {
+            guard infoTimer == nil else { return }
+            trace("held:alert-spacing", state)
+            infoTimer = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self, !Task.isCancelled else { return }
                 self.infoTimer = nil
-                return
+                self.armChatAlert()
             }
-            // Body is also sent to Apple Watch. Never put the actual message text there.
-            let body = String(activity: "New chat update")
-            let alert = AlertConfiguration(title: "Poki", body: "\(body)", sound: .named("PokiProgress.wav"))
-            guard let content = self.content() else {
-                self.infoAlerts.discard()
-                self.infoTimer = nil
-                return
+            return
+        }
+        // A completed tool/scene callback may run while a timer is still suspended. Use it now.
+        infoTimer?.cancel(); infoTimer = nil
+        guard let content = content(), isRunning else { infoAlerts.discard(); return }
+        queuedInfo = infoAlerts.ticket
+        let body = String(activity: "New chat update")
+        let alert = AlertConfiguration(title: "Poki", body: "\(body)", sound: .named("PokiProgress.wav"))
+        enqueue(content, alert: alert, infoTicket: infoAlerts.ticket)
+    }
+
+    func presentationBecameActive() {
+        handedOff = false
+        endSubmissionWindow()
+        clearChatUpdates()
+    }
+
+    // Protect only the submission already in hand, never a run, future input or an alert cooldown.
+    private func beginSubmissionWindow() {
+        submissionGeneration &+= 1
+        let generation = submissionGeneration
+        submissionTask = UIApplication.shared.beginBackgroundTask(withName: "Poki activity handoff") { [weak self] in
+            Task { @MainActor in
+                guard let self, self.submissionGeneration == generation else { return }
+                self.endSubmissionWindow()
             }
-            self.enqueue(content, alert: alert, infoTicket: self.infoAlerts.ticket)
-            await self.tail?.value
-            guard !Task.isCancelled else { return }
-            self.infoTimer = nil
-            if self.infoAlerts.pending { self.armChatAlert() }
+        }
+        guard submissionTask != .invalid else { trace("held:no-background-time", state); return }
+        submissionLimit = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let self, self.submissionGeneration == generation else { return }
+            self.endSubmissionWindow()
         }
     }
 
-    /// Forces an immediate ActivityKit state refresh when returning to the background on iOS 17 so
-    /// SpringBoard replaces any stale or loading Dynamic Island compact snapshot right away.
+    private func endSubmissionWindow() {
+        submissionLimit?.cancel(); submissionLimit = nil
+        guard submissionTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(submissionTask)
+        submissionTask = .invalid
+    }
+
+    /// Submit immediately on scene handoff. ActivityKit, not the app, controls presentation.
     func refreshPresentation() {
-        // A previous trip outside Poki is not a reason to alert again.
-        clearChatUpdates()
+        guard !handedOff else { return }
+        handedOff = true
         let deferred = foregroundApprovalID
         let deferredQuestion = foregroundQuestionID
         foregroundApprovalID = nil
         foregroundQuestionID = nil
         guard activity != nil, !state.isQuiet else { return }
+        beginSubmissionWindow()
         if state.phase == .approval, let ask = state.approval, ask.id == deferred, ask.expires > Date() {
             send(alert: critical(ask.question, ask.lockScreenSummary), critical: true)
         } else if chatUpdatesEnabled(), state.phase == .question, let question = state.question, question.id == deferredQuestion {
             send(alert: critical(StatusWord.needsAnswer.text, String(activity: "Open Poki")), critical: true)
         } else {
             send(alert: nil, critical: true)
+            armChatAlert()
+        }
+        if submissionTask != .invalid {
+            let generation = submissionGeneration, submission = tail
+            Task { [weak self] in
+                await submission?.value
+                guard let self, self.submissionGeneration == generation else { return }
+                self.endSubmissionWindow()
+            }
         }
     }
 
@@ -494,6 +549,7 @@ final class ActivityController {
             // The app belongs to its run: a run that never reads the screen must not finish in the last run's app.
             if state.app == old.app { state.app = nil }
             tally = Tally()
+            lastTrace.removeAll(keepingCapacity: true)
             if planFinished { state.plan = nil; planFinished = false }
             // What the last run came to belongs to it.
             state.result = nil; state.task = nil
@@ -544,7 +600,7 @@ final class ActivityController {
         // Approval: always pops up and lights the screen.
         if let approval = state.approval, approval.id != old.approval?.id {
             // An alert while Poki is foregrounded may not expand until the owner leaves the app.
-            foregroundApprovalID = UIApplication.shared.applicationState == .background ? nil : approval.id
+            foregroundApprovalID = outsidePoki() ? nil : approval.id
             alert = critical(approval.question, approval.lockScreenSummary)
         }
         if state.approval == nil, let was = old.approval, state.phase != .stopped {
@@ -743,12 +799,31 @@ final class ActivityController {
 
     // MARK: Sending
 
+    // Never record content, app/approval IDs, chat, question text, input, or screen data.
+    private func trace(_ stage: String, _ snapshot: PokiState) {
+        let context = "phase=\(snapshot.phase.rawValue) step=\(snapshot.stepCount) batch=\(snapshot.batchInput?.action ?? 0) foreground=\(!outsidePoki())"
+        guard lastTrace[stage] != context else { return }
+        lastTrace[stage] = context
+        AppLog.shared.add("activity", "\(stage) \(context)")
+    }
+
     private func send(alert: AlertConfiguration?, critical: Bool) {
-        guard let id = activity?.id else { tally.withoutActivity += 1; return }
+        trace(alert != nil ? "offered:alert" : "offered:snapshot", state)
+        guard let id = activity?.id else { tally.withoutActivity += 1; trace("held:no-activity", state); return }
         if critical || alert != nil {
             worker?.cancel(); worker = nil
-            budget.spend(at: Self.now())
+            progressGeneration &+= 1; progressQueued = false
+            budget.spend(at: uptime())
             enqueue(content(), alert: alert)
+            return
+        }
+        guard !progressQueued else { trace("held:coalesced", state); return }
+        // A background callback with a token can publish the latest snapshot even if its sleeper
+        // hasn't resumed. One passive slot reads the latest state at the head of the ordered tail.
+        if outsidePoki(), budget.wait(at: uptime()) == 0 {
+            worker?.cancel(); worker = nil
+            budget.spend(at: uptime())
+            enqueue(content(), alert: nil, progress: progressGeneration)
             return
         }
         guard worker == nil else { return }
@@ -758,29 +833,46 @@ final class ActivityController {
         worker = Task { [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled, self.activity?.id == id else { return }
-            let wait = self.budget.wait(at: Self.now())
+            let wait = self.budget.wait(at: self.uptime())
             self.tally.longestWait = max(self.tally.longestWait, wait)
-            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            if wait > 0 {
+                self.trace("held:budget", self.state)
+                try? await Task.sleep(for: .seconds(wait))
+            }
             guard !Task.isCancelled else { return }
             self.worker = nil
-            self.budget.spend(at: Self.now())
-            self.enqueue(self.content(), alert: nil)
+            self.budget.spend(at: self.uptime())
+            self.enqueue(self.content(), alert: nil, progress: self.progressGeneration)
         }
     }
 
     /// Updates go out one after another, so an alert is never overtaken by an older update.
-    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?, infoTicket: UInt64? = nil) {
+    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?, infoTicket: UInt64? = nil, progress: UInt64? = nil) {
         guard let content, let activity else { return }
+        if progress != nil { progressQueued = true }
         let previous = tail
         let queued = Date()
         tail = Task {
             await previous?.value
             guard self.activity?.id == activity.id else { return }
             var content = content
+            if let progress {
+                guard progress == self.progressGeneration else { return }
+                self.progressQueued = false
+                guard let latest = self.content() else { return }
+                content = latest
+            }
+            defer {
+                if let infoTicket, self.queuedInfo == infoTicket {
+                    self.queuedInfo = nil
+                    self.armChatAlert()
+                }
+            }
             if let infoTicket {
-                guard self.canShowInfo, !self.sendingInput, self.state.batchInput == nil,
-                      self.infoAlerts.take(infoTicket, at: Self.now()), let latest = self.content() else { return }
-                self.budget.spend(at: Self.now())
+                let now = self.uptime(), newest = self.infoAlerts.ticket
+                guard self.queuedInfo == infoTicket, self.canShowInfo, !self.sendingInput, self.state.batchInput == nil,
+                      self.infoAlerts.take(newest, at: now), let latest = self.content() else { return }
+                self.budget.spend(at: now)
                 content = latest
             } else if content.state.chatPreview != nil {
                 // A passive update too may have been queued unlocked before the phone was locked.
@@ -800,6 +892,7 @@ final class ActivityController {
             let began = Date()
             if let alert { await activity.update(content, alertConfiguration: alert) } else { await activity.update(content) }
             if self.activity?.id == activity.id { self.tally.answered += 1 }
+            self.trace(alert == nil ? "delivered:snapshot-returned" : "delivered:alert-returned", content.state)
             let seconds = Date().timeIntervalSince(began)
             if alert != nil {
                 // For the Activity Log: iOS opens the island for an alert, but not while Poki itself is in
@@ -811,8 +904,6 @@ final class ActivityController {
             AppLog.shared.add("activity", "the update to \(content.state.phase.rawValue) step \(content.state.stepCount) took \(String(format: "%.1f", seconds)) s; \(activity.activityState)")
         }
     }
-
-    private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// ActivityKit refuses a state over 4 KB. Ours is far smaller, but long texts from an agent are cut
     /// so an update is never lost to size.
@@ -978,7 +1069,7 @@ struct ChatAlertWindow {
     }
 
     func delay(at now: TimeInterval) -> TimeInterval {
-        max(0.25, lastSent + 6 - now)
+        max(0, lastSent + 6 - now)
     }
 
     mutating func discard() { newest = nil }

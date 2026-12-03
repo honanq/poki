@@ -363,6 +363,15 @@ extension PokiState {
             } else {
                 title = current ?? (ActivityWords.statusLines.contains(headline) ? ActivityWords.local(headline) : StatusWord.running.text)
             }
+            let progress: ActivityFace.Compact
+            if let batch {
+                let position = batch.nestedStep.map { "↳\($0)" } ?? "\(batch.action)/\(batch.total)"
+                progress = .text(position, .accent)
+            } else if stepCount > 0 {
+                progress = .operations(completed: completed, action: latest)
+            } else {
+                progress = workingCompact(app: inApp)
+            }
             return ActivityFace(
                 symbol: voice != nil ? "waveform" : "hand.tap.fill",
                 bear: .phone, size: .working,
@@ -372,8 +381,7 @@ extension PokiState {
                 subtitle: (phase == .working ? chatPreview?.nonBlank : nil) ?? (failed ? last : planContext),
                 bottom: .progress(line: name != nil || plan != nil || stepCount > 0, stop: chatPreview == nil),
                 thumbnail: hasThumbnail ? .large : .none,
-                compact: stepCount > 0 ? .operations(completed: completed, action: latest)
-                    : workingCompact(app: inApp))
+                compact: progress)
         case .approval:
             guard let approval else { return quietFace }
             let question = approval.question
