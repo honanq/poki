@@ -58,6 +58,14 @@ final class ActivityController {
     private var queuedInfo: UInt64?
     private var progressGeneration: UInt64 = 0
     private var progressQueued = false
+    /// The snapshot the island last received. A progress update can be lost to a queue slot that
+    /// never gave itself back, or to the system; the heartbeat compares against this and pushes the
+    /// newest state again, so a run cannot stay on its first step.
+    private var lastDelivered: PokiState?
+    private var lastPushBack = Date.distantPast
+    private var heartbeat: Task<Void, Never>?
+    /// Identifies the progress worker, so a cancelled one cannot clear its successor's slot.
+    private var workerTicket: UInt64 = 0
     private var lastTrace = [String: String]()
     private var handedOff = false
     private var submissionTask = UIBackgroundTaskIdentifier.invalid
@@ -102,6 +110,9 @@ final class ActivityController {
         foregroundQuestionID = nil
         foregroundApprovalID = nil
         worker?.cancel(); worker = nil
+        workerTicket &+= 1
+        heartbeat?.cancel(); heartbeat = nil
+        lastDelivered = nil
         progressGeneration &+= 1; progressQueued = false
         activity = nil
         contentObserver?.cancel()
@@ -211,6 +222,11 @@ final class ActivityController {
             // Ending the previous ID keeps its own captured tail. It must not block this ID's updates.
             tail = nil
             budget = UpdateBudget()
+            progressGeneration &+= 1
+            progressQueued = false
+            workerTicket &+= 1
+            lastDelivered = content.state
+            armHeartbeat()
             lastError = nil
             contentObserver = Task { [weak self] in
                 for await content in started.contentUpdates {
@@ -218,6 +234,13 @@ final class ActivityController {
                     self.tally.reported += 1
                     self.held = (content.state.phase, content.state.stepCount)
                     self.trace("reported", content.state)
+                    // The system is showing an older snapshot than the run has reached: hand it the
+                    // newest one now instead of waiting for the next heartbeat.
+                    if content.state.stepCount < self.state.stepCount, Date().timeIntervalSince(self.lastPushBack) > 3 {
+                        self.lastPushBack = Date()
+                        self.trace("reported:behind", content.state)
+                        self.send(alert: nil, critical: true)
+                    }
                 }
             }
             // Dismissed by the person (swiped away) or ended by iOS: start again next time.
@@ -830,7 +853,12 @@ final class ActivityController {
         // Incoming progress updates the state under this worker; it never restarts its deadline.
         // Keep it OUT of the ordered tail until it can send, so an approval can pass it at once.
         let previous = tail
-        worker = Task { [weak self] in
+        workerTicket &+= 1
+        let ticket = workerTicket
+        worker = Task { [weak self, ticket] in
+            // Every way out hands the slot back. One dropped send used to freeze progress for the
+            // rest of the run, until a critical update happened to pass it.
+            defer { if let self, self.workerTicket == ticket { self.worker = nil } }
             await previous?.value
             guard let self, !Task.isCancelled, self.activity?.id == id else { return }
             let wait = self.budget.wait(at: self.uptime())
@@ -840,10 +868,30 @@ final class ActivityController {
                 try? await Task.sleep(for: .seconds(wait))
             }
             guard !Task.isCancelled else { return }
-            self.worker = nil
             self.budget.spend(at: self.uptime())
             self.enqueue(self.content(), alert: nil, progress: self.progressGeneration)
         }
+    }
+
+    /// A run keeps changing while Poki is not in front. Whenever the newest snapshot differs from the
+    /// one the island received, push it again: a coalesced or dropped update can then never leave the
+    /// card showing the first step until the person opens the chat.
+    private func armHeartbeat() {
+        guard heartbeat == nil else { return }
+        heartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, !Task.isCancelled, self.activity != nil else { return }
+                self.beat()
+            }
+        }
+    }
+
+    private func beat() {
+        guard outsidePoki(), Self.runPhases.contains(state.phase) else { return }
+        guard let content = content(), content.state != lastDelivered else { return }
+        trace("retry:heartbeat", state)
+        send(alert: nil, critical: true)
     }
 
     /// Updates go out one after another, so an alert is never overtaken by an older update.
@@ -854,7 +902,11 @@ final class ActivityController {
         let queued = Date()
         tail = Task {
             await previous?.value
-            guard self.activity?.id == activity.id else { return }
+            guard self.activity?.id == activity.id else {
+                // The activity was replaced: give the slot back so this ID's successor is not blocked.
+                if progress != nil, progress == self.progressGeneration { self.progressQueued = false }
+                return
+            }
             var content = content
             if let progress {
                 guard progress == self.progressGeneration else { return }
@@ -891,6 +943,7 @@ final class ActivityController {
             self.tally.sent += 1
             let began = Date()
             if let alert { await activity.update(content, alertConfiguration: alert) } else { await activity.update(content) }
+            self.lastDelivered = content.state
             if self.activity?.id == activity.id { self.tally.answered += 1 }
             self.trace(alert == nil ? "delivered:snapshot-returned" : "delivered:alert-returned", content.state)
             let seconds = Date().timeIntervalSince(began)
