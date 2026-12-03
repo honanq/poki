@@ -130,8 +130,6 @@ struct ActivityFace: Hashable {
     /// SF Symbol used for the in-app debug preview list icon.
     var symbol: String = "sparkles"
     var bear: ActivityBear
-    /// Nil outside real phone work. Both ends of a receipt animation are open eyes.
-    var focusBeat: Double? = nil
     var size: Size
     /// The small line over the title, in the accent colour: the app a run is in, the setup checklist's step.
     var kicker: String? = nil
@@ -324,9 +322,6 @@ extension PokiState {
             face.bottom = .none
             face.compact = .text(String(activity: "Stalled"), .quiet)
             face.stale = true
-        }
-        if !stale, phase == .working, face.bear == .phone {
-            face.focusBeat = Double(max(0, stepCount - failedCount) % 2)
         }
         return face
     }

@@ -1,6 +1,42 @@
 import SwiftUI
 import UIKit
 
+/// The 10.8 s reading cycle the owner approved on 2026-12-03: three blinks, unevenly spaced, and a
+/// gaze that rarely moves. Sampling either end of the cycle gives the same open, forward eyes, so a
+/// face that reconnects never starts mid-blink.
+enum FocusBeat {
+    static let duration = 10.8
+    static let starts = [1.12, 4.58, 7.55]
+    static let close = 0.060, heldUntil = 0.083, end = 0.190
+
+    static func smooth(_ x: Double) -> Double {
+        let x = min(1, max(0, x))
+        return x * x * (3 - 2 * x)
+    }
+
+    static func blink(_ elapsed: Double) -> Double {
+        guard elapsed > 0, elapsed < end else { return 0 }
+        if elapsed < close { return smooth(elapsed / close) }
+        return 1 - smooth((elapsed - heldUntil) / (end - heldUntil))
+    }
+
+    // (start, duration, target). Between marks the pupils stay put.
+    static let glances: [(at: Double, span: Double, target: Double)] = [
+        (0.54, 0.13, 0.8), (1.46, 0.16, 0.28), (2.40, 0.16, -0.46), (3.18, 0.14, 0),
+        (5.30, 0.15, 1), (6.28, 0.15, 0.14), (7.15, 0.14, 0), (8.83, 0.15, -0.46), (9.61, 0.17, 0)
+    ]
+
+    static func sample(at time: Double) -> (closure: Double, gaze: Double) {
+        let t = max(time, 0).truncatingRemainder(dividingBy: duration)
+        var gaze = 0.0
+        for mark in glances {
+            if t < mark.at { break }
+            gaze += (mark.target - gaze) * smooth((t - mark.at) / mark.span)
+        }
+        return (starts.reduce(0) { max($0, blink(t - $1)) }, gaze)
+    }
+}
+
 /// The bear's face for Poki's state, alive: it blinks every few seconds, now and then twice, and
 /// gives a small hop when its state changes (ESP-468). It fills the square it is given.
 ///
@@ -71,21 +107,27 @@ private struct MovingEyes: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            if pace == .working {
-                WorkingBearArtwork(open: "PokiBearCutSmall-on-your-phone", lids: "FocusBearLids",
-                                   glancing: "FocusBearGlance", side: side, closure: shut, gaze: gaze)
-            } else if let eyes = BearEyes.table[mood], let lids = BearEyes.lids(mood), let face = PokiMood.cutout(mood, small: true) {
+            if let eyes = BearEyes.table[mood], let lids = BearEyes.lids(mood), let face = PokiMood.cutout(mood, small: true) {
                 Image(uiImage: lids).resizable().interpolation(.high)
                 ForEach(eyes.indices, id: \.self) { i in
                     let eye = eyes[i]
-                    Image(uiImage: face).resizable().interpolation(.high)
-                        .frame(width: side, height: side)
-                        .mask(alignment: .topLeading) {
-                            Ellipse().frame(width: eye.width * side, height: eye.height * side)
-                                .offset(x: eye.minX * side, y: eye.minY * side)
-                        }
-                        // The lids close toward the lower part of the eye, as the sleeping face's do.
-                        .modifier(EyeShut(shut: shut, anchor: UnitPoint(x: eye.midX, y: eye.minY + eye.height * 0.62)))
+                    // Working looks down at the phone, and now and then across it. The socket keeps
+                    // its place; only the face inside it drifts, by the 1.4% the owner approved.
+                    let drift = pace == .working
+                        ? CGSize(width: gaze * side * 0.014, height: max(0, gaze) * side * 0.006)
+                        : .zero
+                    ZStack(alignment: .topLeading) {
+                        Image(uiImage: face).resizable().interpolation(.high)
+                            .frame(width: side, height: side)
+                            .offset(x: drift.width, y: drift.height)
+                    }
+                    .frame(width: side, height: side, alignment: .topLeading)
+                    .mask(alignment: .topLeading) {
+                        Ellipse().frame(width: eye.width * side, height: eye.height * side)
+                            .offset(x: eye.minX * side, y: eye.minY * side)
+                    }
+                    // The lids close toward the lower part of the eye, as the sleeping face's do.
+                    .modifier(EyeShut(shut: shut, anchor: UnitPoint(x: eye.midX, y: eye.minY + eye.height * 0.62)))
                 }
             } else if let face = PokiMood.cutout(mood, small: true) {
                 Image(uiImage: face).resizable().interpolation(.high)

@@ -556,50 +556,12 @@ private struct ActivityFocusArt: View {
     let face: ActivityFace
     let size: Size
     let side: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isLuminanceReduced) private var dimmed
 
     var body: some View {
-        let name = face.bear.image + size.rawValue
-        if !reduceMotion, !dimmed, let beat = face.focusBeat {
-            if size == .large {
-                reading(beat, time: nil)
-            } else {
-                // Only a host that plays local keyframes shows a continuous loop. An archived
-                // snapshot gets open eyes; no timer, push or Activity.update is needed to draw it.
-                Image(name).resizable().interpolation(.high).frame(width: side, height: side)
-                    .keyframeAnimator(initialValue: 0.0, repeating: true) { _, time in
-                        reading(beat, time: time)
-                    } keyframes: { _ in
-                        LinearKeyframe(FocusBeat.duration, duration: FocusBeat.duration)
-                    }
-            }
-        } else {
-            Image(name).resizable().interpolation(.high).frame(width: side, height: side)
-        }
-    }
-
-    private func reading(_ beat: Double, time: Double?) -> some View {
-        let sample = time.map { FocusBeat.sample(at: $0) }
-        return ReceiptEyes(suffix: size.rawValue, side: side, beat: beat, loopClosure: sample?.closure ?? 0,
-                           loopGaze: sample?.gaze)
-            .animation(.linear(duration: FocusBeat.end), value: beat)
-    }
-}
-
-/// Interpolate one real snapshot change through a blink. At either resting endpoint the lids are open.
-private struct ReceiptEyes: View, Animatable {
-    let suffix: String
-    let side: CGFloat
-    var beat: Double
-    let loopClosure: Double
-    let loopGaze: Double?
-    var animatableData: Double { get { beat } set { beat = newValue } }
-    var body: some View {
-        WorkingBearArtwork(open: "ActivityBear-phone" + suffix, lids: "FocusBearLids" + suffix,
-                           glancing: "FocusBearGlance" + suffix, side: side,
-                           closure: loopGaze == nil ? FocusBeat.blink(beat * FocusBeat.end) : loopClosure,
-                           gaze: min(1, (loopGaze ?? 0) + (loopGaze == nil ? 0.45 : 0.20) * beat))
+        // A Live Activity is a snapshot the system draws; nothing here runs a clock. The pose is the
+        // working bear's open-eyed still, and it changes only when a real update replaces it.
+        Image(face.bear.image + size.rawValue).resizable().interpolation(.high)
+            .frame(width: side, height: side)
     }
 }
 
