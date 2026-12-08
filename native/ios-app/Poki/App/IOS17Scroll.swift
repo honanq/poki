@@ -33,6 +33,15 @@ struct PokiScrollPosition {
         set { storage = newValue }
     }
 
+    /// Keep the transcript aligned while following new rows. The legacy scroll view calculates its own inset-adjusted end.
+    mutating func scrollToBottom(y: CGFloat?) {
+        if #available(iOS 18, *) {
+            if let y { native.scrollTo(x: 0, y: y) }
+        } else {
+            scrollTo(edge: .bottom)
+        }
+    }
+
     mutating func scrollTo(edge: Edge) {
         self.edge = edge
         target = nil

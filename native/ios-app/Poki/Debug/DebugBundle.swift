@@ -165,10 +165,16 @@ enum DebugBundle {
             try write(startup ?? "", "startup.log")
             let zip = try zipped(contents)
             let target = FileManager.default.temporaryDirectory.appendingPathComponent(fileName(build: manifest.build, at: now))
-            try? FileManager.default.removeItem(at: target)
-            try FileManager.default.copyItem(at: zip, to: target)
-            return target
+            return try exportArchive(zip, to: target)
         }.value
+    }
+
+    /// Consumes the staging archive, keeping only the named file handed to the share sheet.
+    static func exportArchive(_ zip: URL, to target: URL) throws -> URL {
+        defer { try? FileManager.default.removeItem(at: zip) }
+        try? FileManager.default.removeItem(at: target)
+        try FileManager.default.copyItem(at: zip, to: target)
+        return target
     }
 
     /// The folder as one zip, by the system's own archiver (a coordinated read for uploading).

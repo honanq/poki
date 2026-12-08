@@ -1,6 +1,47 @@
 import Foundation
 import UserNotifications
 
+protocol NoticeCenter {
+    func removePendingNotificationRequests(withIdentifiers identifiers: [String])
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String])
+    func add(_ request: UNNotificationRequest, withCompletionHandler completionHandler: (@Sendable (Error?) -> Void)?)
+}
+
+extension UNUserNotificationCenter: NoticeCenter {}
+
+enum NoticeDelivery {
+    enum Removal { case pending, delivered, both }
+
+    private static let queue = DispatchQueue(label: "poki.notifications", qos: .userInitiated)
+    @TaskLocal static var center: @Sendable () -> any NoticeCenter = { UNUserNotificationCenter.current() }
+
+    static func post(_ request: UNNotificationRequest, replacing: Removal? = nil, validUntil: Date? = nil) {
+        enqueue { center in
+            if let validUntil, validUntil <= Date() { return }
+            if let replacing { remove([request.identifier], replacing, from: center) }
+            // add returns before the system has registered the request. Hold subsequent edits until then.
+            queue.suspend()
+            center.add(request) { _ in queue.resume() }
+        }
+    }
+
+    static func clear(_ id: String, _ removal: Removal) { clear([id], removal) }
+
+    static func clear(_ ids: [String], _ removal: Removal) {
+        enqueue { center in remove(ids, removal, from: center) }
+    }
+
+    private static func enqueue(_ work: @escaping @Sendable (any NoticeCenter) -> Void) {
+        let makeCenter = center
+        queue.async { work(makeCenter()) }
+    }
+
+    private static func remove(_ ids: [String], _ removal: Removal, from center: any NoticeCenter) {
+        if removal != .delivered { center.removePendingNotificationRequests(withIdentifiers: ids) }
+        if removal != .pending { center.removeDeliveredNotifications(withIdentifiers: ids) }
+    }
+}
+
 /// A time-sensitive notification that keeps an unanswered approval available after iOS collapses
 /// the island. Without a Live Activity, the notification is the immediate prompt.
 enum ApprovalNotice {
@@ -69,13 +110,11 @@ enum ApprovalNotice {
         content.threadIdentifier = "approvals"
         let trigger = delay > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false) : nil
         let request = UNNotificationRequest(identifier: "approval-\(approval.id)", content: content, trigger: trigger)
-        UNUserNotificationCenter.current().add(request)
+        NoticeDelivery.post(request, validUntil: approval.expires.addingTimeInterval(-delay))
     }
 
     static func clear(_ id: String) {
-        let center = UNUserNotificationCenter.current()
-        center.removeDeliveredNotifications(withIdentifiers: ["approval-\(id)"])
-        center.removePendingNotificationRequests(withIdentifiers: ["approval-\(id)"])
+        NoticeDelivery.clear("approval-\(id)", .both)
     }
 }
 
@@ -157,11 +196,10 @@ enum AttentionNotice {
         content.body = body
         content.sound = .default
         content.interruptionLevel = .timeSensitive
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        NoticeDelivery.post(UNNotificationRequest(identifier: id, content: content, trigger: nil), replacing: .delivered)
     }
     @MainActor static func clear() {
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+        NoticeDelivery.clear(id, .delivered)
     }
 }
 
@@ -223,12 +261,11 @@ enum QuestionNotice {
     }
 
     @MainActor private static func post(_ content: UNMutableNotificationContent, immediate: Bool, fallbackDelay: TimeInterval = 0) {
-        let center = UNUserNotificationCenter.current()
-        center.add(UNNotificationRequest(identifier: id, content: content,
+        NoticeDelivery.post(UNNotificationRequest(identifier: id, content: content,
                                          trigger: UNTimeIntervalNotificationTrigger(timeInterval: after, repeats: false)))
         if immediate {
             let later = fallbackDelay > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: fallbackDelay, repeats: false) : nil
-            center.add(UNNotificationRequest(identifier: immediateID, content: content, trigger: later))
+            NoticeDelivery.post(UNNotificationRequest(identifier: immediateID, content: content, trigger: later))
         }
     }
 
@@ -241,8 +278,6 @@ enum QuestionNotice {
     }
 
     private static func clearNotices() {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [id, immediateID])
-        center.removeDeliveredNotifications(withIdentifiers: [id, immediateID])
+        NoticeDelivery.clear([id, immediateID], .both)
     }
 }

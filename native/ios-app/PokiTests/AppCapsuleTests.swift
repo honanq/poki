@@ -115,6 +115,32 @@ final class AppCapsuleTests: XCTestCase {
         XCTAssertEqual(apps("Post on X"), ["com.atebits.Tweetie2"])
     }
 
+    func testIconRefreshDuringCompositionRedrawsAfterCommit() throws {
+        let field = CapsuleTextView()
+        field.font = CapsuleTextView.bodyFont
+        field.setPlain("打开淘宝 ")
+        let range = NSRange(location: 0, length: field.textStorage.length)
+        var original: PillTextAttachment?
+        field.textStorage.enumerateAttribute(.attachment, in: range) { value, _, _ in
+            if let attachment = value as? PillTextAttachment { original = attachment }
+        }
+        let before = try XCTUnwrap(original)
+        field.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNotNil(field.markedTextRange)
+        NotificationCenter.default.post(name: AppIconStore.changed, object: AppIconStore.shared)
+        field.unmarkText()
+        let plain = field.plainText
+        let selection = field.selectedRange
+        field.reconcile()
+        var updated: PillTextAttachment?
+        field.textStorage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: field.textStorage.length)) { value, _, _ in
+            if let attachment = value as? PillTextAttachment { updated = attachment }
+        }
+        XCTAssertFalse(before === updated)
+        XCTAssertEqual(field.plainText, plain)
+        XCTAssertEqual(field.selectedRange, selection)
+    }
+
     func testOneBackspaceRemovesTheWholeCapsule() {
         let field = CapsuleTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 44), textContainer: nil)
         field.font = CapsuleTextView.bodyFont

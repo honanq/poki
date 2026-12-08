@@ -89,7 +89,7 @@ final class SelfSigner {
     /// A free Apple Account's team signed the installed Poki: its profile lasts 7 days, so Poki keeps
     /// opening past that only when it renews itself, signed in to the Apple Account here.
     var freeSigning: Bool = SelfSigner.installedFreeSigning
-    nonisolated static let installedFreeSigning: Bool = installedProfileIsFree() ?? screenshotFreeSigning
+    nonisolated static var installedFreeSigning: Bool { installedProfileIsFree() ?? screenshotFreeSigning }
     /// Poki Setup put Poki on this phone just now: its signing key still waited in the container at
     /// this launch (`start()` takes it into the Keychain and deletes the file).
     let handedAtLaunch = FileManager.default.fileExists(atPath: SelfSigner.handedIdentity.path)
@@ -894,10 +894,23 @@ final class SelfSigner {
     }
 
     /// Poki's own embedded.mobileprovision (a CMS envelope around a plist). Nil when it has none (simulator).
-    nonisolated static func installedProfile() -> [String: Any]? {
-        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
-              let data = try? Data(contentsOf: url) else { return nil }
-        return profilePlist(data)
+    nonisolated private static let profileLock = NSLock()
+    nonisolated(unsafe) private static var cachedProfile: (url: URL, modified: Date, values: [String: Any])?
+
+    nonisolated static func installedProfile(at url: URL? = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")) -> [String: Any]? {
+        guard let url else { return nil }
+        return profileLock.withLock {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let modified = attributes?[.modificationDate] as? Date
+            if let modified, let cachedProfile,
+               cachedProfile.url == url, cachedProfile.modified == modified { return cachedProfile.values }
+            guard let data = try? Data(contentsOf: url), let values = profilePlist(data) else {
+                cachedProfile = nil
+                return nil
+            }
+            cachedProfile = modified.map { (url, $0, values) }
+            return values
+        }
     }
 
     nonisolated static func profilePlist(_ data: Data) -> [String: Any]? {

@@ -31,6 +31,7 @@ struct PokiApp: App {
         // reads what that version left behind, so it runs before the conversations and the model load.
         FieldDictation.keepButtonForUpgrade()
         #if DEBUG
+        RecentAppPreferences.cleanFixtureIfRequested()
         // Only a dedicated UI-test launch flag installs the disposable Memory
         // source records; production launches never write synthetic conversations.
         MemorySourceUITestFixture.installIfRequested()
@@ -62,7 +63,11 @@ struct PokiApp: App {
         // Started by iOS in the background (a change of place, a shortcut) with Screen History on:
         // reading starts without waiting for Poki to be opened.
         HistoryCapture.shared.monitor(model: model)
-        BackgroundRefresh.register { model.background.woke("background refresh") }
+        BackgroundRefresh.register(shouldContinue: {
+            model.background.isOn || HistoryCapture.isEnabled
+        }, onWake: {
+            model.background.woke("background refresh")
+        })
         _model = State(initialValue: model)
         let chat = ChatModel(app: model)
         _chat = State(initialValue: chat)
@@ -77,6 +82,14 @@ struct PokiApp: App {
                 #if DEBUG
                 .overlay { if UserDefaults.standard.string(forKey: "pokiScreen") == "fonts" { FontCompare().background(Color(.systemBackground)) } }
                 .overlay { if UserDefaults.standard.string(forKey: "pokiScreen") == "bear" { BearStage() } }
+                .overlay(alignment: .top) {
+                    if ProcessInfo.processInfo.arguments.contains("-pokiUITestRecentsFingerprint") {
+                        Text(RecentAppPreferences.persistedFingerprint)
+                            .font(.caption2).accessibilityIdentifier("fixture.recents.fingerprint")
+                        Text(RecentAppPreferences.fixtureHistoryIsNonempty ? "nonempty" : "empty")
+                            .font(.caption2).accessibilityIdentifier("fixture.recents.history")
+                    }
+                }
                 #endif
                 .environment(\.startupLog, startupLog)
                 .environment(\.inDuoSplitView, inDuoSplitView)

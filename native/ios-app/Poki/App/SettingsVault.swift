@@ -13,32 +13,52 @@ enum SettingsVault {
 
     private static func kept(_ key: String) -> Bool { keys.contains(key) || prefixes.contains { key.hasPrefix($0) } }
 
-    /// Puts back every kept setting UserDefaults does not have.
+    /// Restores missing settings, then backs up any values that exist only on this installation.
     static func restore() {
-        guard let data = try? Keychain.read(account),
-              let saved = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return }
-        let defaults = UserDefaults.standard
+        restore(defaults: .standard, read: { try Keychain.read(account) },
+                write: { try Keychain.write($0, account: account) })
+    }
+
+    static func restore(defaults: UserDefaults, read: () throws -> Data?, write: ((Data) throws -> Void)? = nil) {
+        let data: Data?
+        do { data = try read() } catch { return }
+        let saved = settings(in: data)
         var restored = 0
         for (key, value) in saved where kept(key) && defaults.object(forKey: key) == nil {
             defaults.set(value, forKey: key)
             restored += 1
         }
+        if let write { save(ifChangedFrom: saved, defaults: defaults, write: write) }
         if restored > 0 { NSLog("Poki: restored %d settings from the Keychain", restored) }
     }
 
     /// The current kept settings, written to the Keychain.
     static func save() {
-        let all = UserDefaults.standard.dictionaryRepresentation().filter { kept($0.key) }
-        guard !all.isEmpty, let data = try? PropertyListSerialization.data(fromPropertyList: all, format: .binary, options: 0) else { return }
-        if (try? Keychain.read(account)) != data { try? Keychain.write(data, account: account) }
+        save(defaults: .standard, read: { try Keychain.read(account) },
+             write: { try Keychain.write($0, account: account) })
+    }
+
+    static func save(defaults: UserDefaults, read: () throws -> Data?, write: (Data) throws -> Void) {
+        do { save(ifChangedFrom: settings(in: try read()), defaults: defaults, write: write) } catch { return }
+    }
+
+    private static func settings(in data: Data?) -> [String: Any] {
+        guard let data, let saved = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return [:] }
+        return saved
+    }
+
+    private static func save(ifChangedFrom saved: [String: Any], defaults: UserDefaults, write: (Data) throws -> Void) {
+        let settings = defaults.dictionaryRepresentation().filter { kept($0.key) }
+        guard !settings.isEmpty, !NSDictionary(dictionary: saved).isEqual(to: settings),
+              let data = try? PropertyListSerialization.data(fromPropertyList: settings, format: .binary, options: 0) else { return }
+        try? write(data)
     }
 
     nonisolated(unsafe) private static var observer: NSObjectProtocol?
     nonisolated(unsafe) private static var pending: DispatchWorkItem?
 
-    /// Saves a second after the last change to UserDefaults, and once now.
+    /// Saves a second after the last change to UserDefaults.
     static func watch() {
-        save()
         guard observer == nil else { return }
         observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
             pending?.cancel()

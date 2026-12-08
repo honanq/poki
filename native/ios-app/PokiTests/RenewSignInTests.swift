@@ -29,6 +29,30 @@ final class RenewSignInTests: XCTestCase {
         XCTAssertTrue(SelfSigner.profileIsFree(profile))
     }
 
+    func testInstalledProfileReusesTheSameFileUntilItsPathOrModificationDateChanges() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let first = directory.appendingPathComponent("first.mobileprovision")
+        let second = directory.appendingPathComponent("second.mobileprovision")
+        func write(_ value: String, to url: URL, modified: Date) throws {
+            let data = try PropertyListSerialization.data(fromPropertyList: ["Name": value], format: .xml, options: 0)
+            try data.write(to: url)
+            try files.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+        }
+
+        try write("First", to: first, modified: created)
+        XCTAssertEqual(SelfSigner.installedProfile(at: first)?["Name"] as? String, "First")
+        try write("Renewed", to: first, modified: created)
+        XCTAssertEqual(SelfSigner.installedProfile(at: first)?["Name"] as? String, "First")
+        let later = created.addingTimeInterval(60)
+        try files.setAttributes([.modificationDate: later], ofItemAtPath: first.path)
+        XCTAssertEqual(SelfSigner.installedProfile(at: first)?["Name"] as? String, "Renewed")
+        try write("Second", to: second, modified: later)
+        XCTAssertEqual(SelfSigner.installedProfile(at: second)?["Name"] as? String, "Second")
+    }
+
     func testAsksOnceAfterSetupForAFreeInstallWithoutSignIn() {
         let expiry = created.addingTimeInterval(7 * 86_400)
         func ask(free: Bool = true, needs: Bool = true, known: Bool = true, after: Bool = true, askedFor: Double? = nil) -> Bool {

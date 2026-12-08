@@ -649,6 +649,7 @@ final class AppModel {
     }
 
     isolated deinit {
+        eventsTask?.cancel()
         ScreenWakeLock.shared.setAllowed(false)
         idleTimer?.invalidate()
         handoffTimer?.invalidate()

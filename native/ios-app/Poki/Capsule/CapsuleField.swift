@@ -243,6 +243,7 @@ final class CapsuleTextView: UITextView {
     static var bodyFont: UIFont { textFont() }
     private var requestedCategory: UIContentSizeCategory?
     private var needsFontRefresh = false
+    private var needsIconRefresh = false
 
     func updateFont(for category: UIContentSizeCategory) {
         requestedCategory = category
@@ -321,13 +322,18 @@ final class CapsuleTextView: UITextView {
     func reconcile() {
         guard markedTextRange == nil else { return }
         if needsFontRefresh { refreshFont() }
+        if needsIconRefresh {
+            redraw()
+            return
+        }
         let wanted = CapsuleText.segments(plainText)
         guard wanted != segments() else { return }
         replaceKeepingSelection(with: wanted)
     }
 
     private func redraw() {
-        guard markedTextRange == nil else { return }
+        guard markedTextRange == nil else { needsIconRefresh = true; return }
+        needsIconRefresh = false
         replaceKeepingSelection(with: CapsuleText.segments(plainText))
     }
 

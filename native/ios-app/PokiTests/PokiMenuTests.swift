@@ -27,6 +27,51 @@ final class PokiMenuTests: XCTestCase {
         }
     }
 
+    func testMountingClosedMenusDoesNotProbeTheAccountStore() throws {
+        let app = AppModel(launcher: FakeLauncher(), pairer: FakePairing(), storage: storage.storage)
+        ModelKeys.setSelectedProvider(.chatgpt, in: storage.storage)
+        let directory = storage.codexHome
+        for index in 0..<3 {
+            if FileManager.default.fileExists(atPath: directory.path) {
+                try FileManager.default.removeItem(at: directory)
+            }
+            let identifier = "closed-menu-\(index)"
+            let window = try show(
+                PokiMenu(openModel: {}, accessibilityIdentifier: identifier) { Text("Poki") }
+                    .environment(app)
+            )
+            settle { self.menuButton(in: window, identifier: identifier)?.menu != nil }
+            XCTAssertNotNil(menuButton(in: window, identifier: identifier)?.menu)
+            // Looking up this account recreates its home before querying the keychain.
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path),
+                           "Mounting closed menu \(index) probed the account store")
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+    }
+
+    func testReopeningMenuReusesAvailabilityUntilTheKeyChanges() throws {
+        let app = AppModel(launcher: FakeLauncher(), pairer: FakePairing(), storage: storage.storage)
+        let identifier = "account-menu"
+        let window = try show(PokiMenu(openModel: {}, accessibilityIdentifier: identifier) { Text("Poki") }.environment(app))
+        settle { self.menuButton(in: window, identifier: identifier) != nil }
+        let button = try XCTUnwrap(menuButton(in: window, identifier: identifier))
+        func modelItem() throws -> String? {
+            flattenMenuElements(try openedMenu(on: button)).compactMap(\.accessibilityIdentifier)
+                .first { $0 == "status.model" || $0 == "status.addModel" }
+        }
+        XCTAssertEqual(try modelItem(), "status.addModel")
+        try ModelKeys.save("test-only", for: .anthropic, storage: storage.storage)
+        XCTAssertEqual(try modelItem(), "status.model")
+        if FileManager.default.fileExists(atPath: storage.codexHome.path) {
+            try FileManager.default.removeItem(at: storage.codexHome)
+        }
+        XCTAssertEqual(try modelItem(), "status.model")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storage.codexHome.path))
+        ModelKeys.remove(.anthropic, storage: storage.storage)
+        XCTAssertEqual(try modelItem(), "status.addModel")
+    }
+
     func testHomeBearMenuAnchorsBelowAvatarWithoutCoveringFace() throws {
         let app = AppModel(launcher: FakeLauncher(), pairer: FakePairing(), storage: storage.storage)
         let bearPlace = CGRect(x: 161, y: 260, width: 80, height: 80)
@@ -110,7 +155,7 @@ final class PokiMenuTests: XCTestCase {
 
         settle { self.menuButton(in: window, identifier: "home.poki")?.menu != nil }
         let button = try XCTUnwrap(menuButton(in: window, identifier: "home.poki"))
-        let menu = try XCTUnwrap(button.menu)
+        let menu = try openedMenu(on: button)
         let elements = flattenMenuElements(menu)
 
         let modelElement = elements.first {
@@ -168,7 +213,7 @@ final class PokiMenuTests: XCTestCase {
 
         settle { self.menuButton(in: window, identifier: "home.poki")?.menu != nil }
         let button = try XCTUnwrap(menuButton(in: window, identifier: "home.poki"))
-        let menu = try XCTUnwrap(button.menu)
+        let menu = try openedMenu(on: button)
         let elements = flattenMenuElements(menu)
 
         let modelMenu = try XCTUnwrap(
@@ -301,6 +346,12 @@ final class PokiMenuTests: XCTestCase {
             if let found = menuButton(in: subview, identifier: identifier) { return found }
         }
         return nil
+    }
+
+    private func openedMenu(on button: UIButton) throws -> UIMenu {
+        let interaction = try XCTUnwrap(button.contextMenuInteraction)
+        _ = try XCTUnwrap(button.contextMenuInteraction(interaction, configurationForMenuAtLocation: .zero))
+        return try XCTUnwrap(button.menu)
     }
 
     private func flattenMenuElements(_ menu: UIMenu) -> [UIMenuElement] {

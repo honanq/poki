@@ -24,14 +24,32 @@ final class Hold: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var engine: AVAudioEngine?
     private var location: CLLocationManager?
     private var observers: [NSObjectProtocol] = []
-    private let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("hold-log.txt")
+    private let file: URL
+    private let makeConnection: @MainActor (NWEndpoint.Port) -> NWConnection?
+    private let makeHeartbeat: @MainActor (@escaping @Sendable (Timer) -> Void) -> Timer
 
-    override init() {
+    override convenience init() {
+        self.init(file: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("hold-log.txt"))
+    }
+
+    init(file: URL,
+         makeConnection: @escaping @MainActor (NWEndpoint.Port) -> NWConnection? = {
+             NWConnection(host: "10.7.0.1", port: $0, using: .tcp)
+         },
+         makeHeartbeat: @escaping @MainActor (@escaping @Sendable (Timer) -> Void) -> Timer = {
+             Timer.scheduledTimer(withTimeInterval: 1, repeats: true, block: $0)
+         }) {
+        self.file = file
+        self.makeConnection = makeConnection
+        self.makeHeartbeat = makeHeartbeat
         super.init()
         if let previous = try? String(contentsOf: file, encoding: .utf8), !previous.isEmpty {
             log = ["previous run:"] + previous.split(separator: "\n").map(String.init)
         }
     }
+
+    isolated deinit { stop() }
 
     private func note(_ line: String) {
         let now = Date()
@@ -51,13 +69,14 @@ final class Hold: NSObject, ObservableObject, CLLocationManagerDelegate {
         note("hold 10.7.0.1:\(number), experiment: \(experiment.rawValue)")
         observe()
         startExperiment()
-        let c = NWConnection(host: "10.7.0.1", port: nwPort, using: .tcp)
-        c.stateUpdateHandler = { [weak self] state in Task { @MainActor in self?.note("connection: \(state)") } }
-        c.start(queue: .main)
-        receive(c)
-        connection = c
+        if let c = makeConnection(nwPort) {
+            c.stateUpdateHandler = { [weak self] state in Task { @MainActor in self?.note("connection: \(state)") } }
+            c.start(queue: .main)
+            receive(c)
+            connection = c
+        }
         lastBeat = Date()
-        heartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        heartbeat = makeHeartbeat { [weak self] _ in
             Task { @MainActor in
                 guard let self, let last = self.lastBeat else { return }
                 let gap = Date().timeIntervalSince(last)

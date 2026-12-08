@@ -43,6 +43,8 @@ final class AppIconStore {
     @ObservationIgnored private let installedIcon: (String, Bool) -> UIImage?
     private static let log = Logger(subsystem: "nz.zheha.poki", category: "icons")
 
+    @ObservationIgnored var lookup: (String) async -> AppStoreLookup.Answer = { await AppStoreLookup.icon($0) }
+
     init(installed: ((String, Bool) -> UIImage?)? = nil) {
         installedIcon = installed ?? { SystemIcons.icon($0, dark: $1) }
     }
@@ -78,9 +80,11 @@ final class AppIconStore {
               !fetching.contains(id), !DiskCache.missedRecently(id) else { return }
         fetching.insert(id)
         defer { fetching.remove(id) }
-        switch await AppStoreLookup.icon(id) {
+        switch await lookup(id) {
         case .found(let image):
             DiskCache.write(image, id)
+            followDirectory()
+            guard Self.bundleID(app) == id else { return }
             memory[key] = image
             announce()
         case .absent:
@@ -325,7 +329,7 @@ private enum DiskCache {
 }
 
 /// The App Store's public lookup (iTunes Search API) by bundle ID, in the store of the phone's region.
-private enum AppStoreLookup {
+enum AppStoreLookup {
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 6
