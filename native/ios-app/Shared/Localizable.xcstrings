@@ -1,6 +1,18 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Fast Screen Decisions" : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "快速屏幕决策" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "快速螢幕決策" } }
+      }
+    },
+    "Use less model reasoning after a successful screen read on supported models. New chats use the first message or plan title without an extra model request." : {
+      "localizations" : {
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "成功读屏后，支持的模型会减少推理。新会话直接使用首条消息或计划标题，无需额外请求模型。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "成功讀取螢幕後，支援的模型會減少推理。新對話直接使用首則訊息或計畫標題，無須額外請求模型。" } }
+      }
+    },
     "Memory Page Changed": {
       "localizations": {
         "zh-Hans": {

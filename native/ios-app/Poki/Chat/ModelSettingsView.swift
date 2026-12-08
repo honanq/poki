@@ -17,12 +17,20 @@ struct ModelSettingsView: View {
     /// when the key is there but live voice is off.
     var opensVoiceKey = false
     @State private var enteringVoiceKey = false
+    @AppStorage(ScreenDecisionSpeed.key) private var fastScreenDecisions = true
     @State private var showingLiveVoice = false
     @State private var openedForVoice = false
 
     var body: some View {
         List {
             ModelSettingsSections()
+            Section {
+                Toggle("Fast Screen Decisions", isOn: $fastScreenDecisions)
+                    .accessibilityIdentifier("models.fastScreenDecisions")
+            } footer: {
+                Text("Use less model reasoning after a successful screen read on supported models. New chats use the first message or plan title without an extra model request.")
+                    .settingsFooter()
+            }
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(16)

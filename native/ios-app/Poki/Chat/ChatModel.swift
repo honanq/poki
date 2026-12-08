@@ -836,8 +836,9 @@ final class ChatModel {
         }
         let runSession = sessionID
         let model = ModelKeys.selectedModel
-        // The first message names the chat: a few words from the chat's own model, in the background.
-        if kind == .poki, !again, entries.filter({ if case .you = $0.kind { return true }; return false }).count == 1,
+        // In standard mode the chat model supplies a short name in the background.
+        if kind == .poki, !again, !ScreenDecisionSpeed.enabled(in: app.storage),
+           entries.filter({ if case .you = $0.kind { return true }; return false }).count == 1,
            let piModel = provider.piModel(model) {
             let id = sessionID
             let store = self.store
@@ -2077,6 +2078,13 @@ final class ChatModel {
     private func nameTask(_ title: String) {
         guard let id = planID, let i = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[i].title = title
+        // In fast mode use the title already returned with the first task's plan. Until then,
+        // Sessions uses its existing local first-message title without a second provider request.
+        if kind == .poki, ScreenDecisionSpeed.enabled(in: app.storage),
+           let first = entries.first(where: { if case .you = $0.kind { return true }; return false }),
+           first.id == taskRequestID, let saved = store.session(sessionID), saved.autoName == nil, saved.customName == nil {
+            store.setAutoName(sessionID, title)
+        }
     }
 
     /// A title is a few words on one line. A sentence is not one (over 40 characters): the card

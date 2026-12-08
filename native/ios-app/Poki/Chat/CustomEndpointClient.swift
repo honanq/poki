@@ -50,6 +50,11 @@ final class CustomEndpointClient: ProviderHTTPClient, @unchecked Sendable {
     private let inner: any ProviderHTTPClient
     private let lock = NSLock()
     private var last: Seen?
+    private struct FastDestination: Hashable {
+        let url: URL
+        let model: String
+    }
+    private var rejectedThinking = Set<FastDestination>()
     /// The address requests are made for, and the ones to move them to, in order.
     private let primary: String?
     let backups: [String]
@@ -68,6 +73,19 @@ final class CustomEndpointClient: ProviderHTTPClient, @unchecked Sendable {
     convenience init(for model: Model, sessionID: String? = nil) {
         self.init(primary: model.baseUrl, backups: Self.backupAddresses(for: model),
                   conversationSessionID: sessionID)
+    }
+
+    /// This view shares the conversation's rejection cache and diagnostics, without changing other turns.
+    func forFastScreenDecision() -> any ProviderHTTPClient { FastScreenClient(endpoint: self) }
+
+    private struct FastScreenClient: ProviderHTTPClient {
+        let endpoint: CustomEndpointClient
+        func send(_ request: URLRequest) async throws -> ProviderHTTPResponse {
+            try await send(request, timeoutPolicy: .request)
+        }
+        func send(_ request: URLRequest, timeoutPolicy: ProviderHTTPTimeoutPolicy) async throws -> ProviderHTTPResponse {
+            try await endpoint.send(request, timeoutPolicy: timeoutPolicy, fastScreen: true)
+        }
     }
 
     /// A backup URL is a *new* recipient. Do not forward the primary's OpenCode session
@@ -138,6 +156,11 @@ final class CustomEndpointClient: ProviderHTTPClient, @unchecked Sendable {
     /// Chat Completions gateways may reject `store` even when they accept the rest of the
     /// OpenAI format. Responses keeps its separate storage contract.
     static func scopedForDestination(_ request: URLRequest) -> URLRequest {
+        scopedForDestination(request) { _ in false }
+    }
+
+    private static func scopedForDestination(_ request: URLRequest,
+                edit: (inout [String: Any]) -> Bool) -> URLRequest {
         guard !acceptsSessionCache(url: request.url) else { return request }
         var updated = request
         if let fields = updated.allHTTPHeaderFields {
@@ -152,7 +175,8 @@ final class CustomEndpointClient: ProviderHTTPClient, @unchecked Sendable {
             let removedCacheKey = payload.removeValue(forKey: "prompt_cache_key") != nil
             let removedStore = updated.url?.path.hasSuffix("/chat/completions") == true
                 ? payload.removeValue(forKey: "store") != nil : false
-            guard removedCacheKey || removedStore,
+            let changed = edit(&payload)
+            guard removedCacheKey || removedStore || changed,
                   let encoded = try? JSONSerialization.data(withJSONObject: payload) else { return updated }
             updated.httpBody = encoded
             if let fields = updated.allHTTPHeaderFields {
@@ -169,38 +193,146 @@ final class CustomEndpointClient: ProviderHTTPClient, @unchecked Sendable {
     }
 
     func send(_ request: URLRequest, timeoutPolicy: ProviderHTTPTimeoutPolicy) async throws -> ProviderHTTPResponse {
-        var attempts = [Self.scopedForDestination(request)]
+        try await send(request, timeoutPolicy: timeoutPolicy, fastScreen: false)
+    }
+
+    private static func acceptsDeepSeekThinking(_ request: URLRequest) -> Bool {
+        guard let url = request.url, let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              request.httpMethod == "POST", url.path.hasSuffix("/chat/completions") else { return false }
+        // These APIs use different reasoning controls, or forbid switching off for some Flash IDs.
+        let excluded = ["openai.com", "chatgpt.com", "opencode.ai", "openrouter.ai", "router.huggingface.co",
+                        "qwencloudapi.com", "qianwenaiapi.com", "api.baseten.co", "inference.baseten.co",
+                        "api.fireworks.ai", "api.mistral.ai", "api.together.ai", "api.together.xyz",
+                        "gateway.ai.cloudflare.com", "api.cloudflare.com"]
+        return !excluded.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    private func send(_ request: URLRequest, timeoutPolicy: ProviderHTTPTimeoutPolicy,
+                      fastScreen: Bool) async throws -> ProviderHTTPResponse {
+        var routes = [request]
         if let primary {
             for backup in backups {
                 guard let url = Self.moved(request.url, from: primary, to: backup) else { continue }
-                let next = Self.routedFallback(request, to: url, conversationSessionID: conversationSessionID)
-                attempts.append(Self.scopedForDestination(next))
+                routes.append(Self.routedFallback(request, to: url, conversationSessionID: conversationSessionID))
             }
         }
         var tried: [String] = []
-        var response: ProviderHTTPResponse?
-        for (index, attempt) in attempts.enumerated() {
-            let isLast = index == attempts.count - 1
+        let trace = ChatStepTiming.current
+        var attemptNumber = 0
+        for (index, route) in routes.enumerated() {
+            let isLast = index == routes.count - 1
             lock.withLock {
-                last = Seen(url: Self.shown(attempt.url))
+                last = Seen(url: Self.shown(route.url))
                 last?.movedFrom = tried
             }
-            do {
-                let answer = try await inner.send(attempt, timeoutPolicy: timeoutPolicy)
-                if !isLast, [502, 503, 504].contains(answer.statusCode) {
-                    tried.append(Self.shown(attempt.url) + " (HTTP \(answer.statusCode))")
-                    continue
+            var tryThinking = fastScreen && Self.acceptsDeepSeekThinking(route)
+            while true {
+                try Task.checkCancellation()
+                var destination: FastDestination?
+                let attempt = Self.scopedForDestination(route) { payload in
+                    guard tryThinking, let url = route.url, let model = payload["model"] as? String else { return false }
+                    let key = FastDestination(url: url, model: model)
+                    guard !self.lock.withLock({ self.rejectedThinking.contains(key) }) else { return false }
+                    let removedEffort = payload.removeValue(forKey: "reasoning_effort") != nil
+                    var removedNestedEffort = false
+                    if var reasoning = payload["reasoning"] as? [String: Any], reasoning.removeValue(forKey: "effort") != nil {
+                        payload["reasoning"] = reasoning.isEmpty ? nil : reasoning
+                        removedNestedEffort = true
+                    }
+                    let disabled = ["type": "disabled"]
+                    guard (payload["thinking"] as? [String: String]) != disabled || removedEffort || removedNestedEffort else { return false }
+                    payload["thinking"] = disabled
+                    destination = key
+                    return true
                 }
-                response = answer
-                break
-            } catch {
-                let failure = (error as? URLError).map { "URLError \($0.code.rawValue)" } ?? String(describing: type(of: error))
-                lock.withLock { last?.failure = failure }
-                if isLast || !Self.movable(error) || Task.isCancelled { throw error }
-                tried.append(Self.shown(attempt.url) + " (\(failure))")
+                let answer: ProviderHTTPResponse
+                do {
+                    try Task.checkCancellation()
+                    attemptNumber += 1
+                    trace?.record("model_http_send", "attempt=\(attemptNumber) bytes=\(attempt.httpBody?.count ?? 0) fast_override=\(destination != nil)")
+                    answer = try await inner.send(attempt, timeoutPolicy: timeoutPolicy)
+                    trace?.record("model_http_headers", "attempt=\(attemptNumber) status=\(answer.statusCode)")
+                } catch {
+                    let failure = (error as? URLError).map { "URLError \($0.code.rawValue)" } ?? String(describing: type(of: error))
+                    lock.withLock { last?.failure = failure }
+                    if isLast || !Self.movable(error) || Task.isCancelled { throw error }
+                    tried.append(Self.shown(route.url) + " (\(failure))")
+                    break
+                }
+                try Task.checkCancellation()
+                if !isLast, [502, 503, 504].contains(answer.statusCode) {
+                    tried.append(Self.shown(route.url) + " (HTTP \(answer.statusCode))")
+                    break
+                }
+                guard let destination, [400, 422].contains(answer.statusCode) else { return observed(answer) }
+                let kept = try await inspectThinkingError(answer)
+                if let kept { return kept }
+                try Task.checkCancellation()
+                _ = lock.withLock { rejectedThinking.insert(destination) }
+                tryThinking = false
             }
         }
-        guard let response else { throw URLError(.cannotConnectToHost) }
+        throw URLError(.cannotConnectToHost)
+    }
+
+    /// Inspect one small, complete error only. Oversized or interrupted errors retain every received byte.
+    private func inspectThinkingError(_ response: ProviderHTTPResponse) async throws -> ProviderHTTPResponse? {
+        var prefix = Data()
+        do {
+            for try await chunk in response.body {
+                try Task.checkCancellation()
+                guard chunk.count <= 8192 - prefix.count else {
+                    // AsyncThrowingStream consumes elements once. observed continues at the next unread chunk.
+                    return observed(response, replay: [prefix, chunk])
+                }
+                prefix.append(chunk)
+            }
+        } catch {
+            try Task.checkCancellation()
+            return observed(response, replay: [prefix], readError: error)
+        }
+        try Task.checkCancellation()
+        if Self.rejectsThinking(prefix) { return nil }
+        return observed(ProviderHTTPResponse(statusCode: response.statusCode, headers: response.headers, body: prefix))
+    }
+
+    private static func rejectsThinking(_ data: Data) -> Bool {
+        func messageRejects(_ message: String) -> Bool {
+            let field = #"[\s'"`]*thinking(?:\.type)?\b(?!\.\w)[\s'"`]*"#
+            let prefix = #"\b(?:unknown|unsupported|unrecognized|unexpected|invalid)\s+(?:(?:request|input|body)\s+)?(?:field|parameter|argument|property|key|value)(?:\s+(?:for|supplied))?\s*[:=]?"#
+            let suffix = #"(?:field\s+|parameter\s+)?(?:is\s+)?(?:not (?:supported|allowed|permitted|recognized)|unsupported|invalid|forbidden)\b"#
+            return message.range(of: prefix + field, options: [.regularExpression, .caseInsensitive]) != nil ||
+                message.range(of: #"(?<![.\w])"# + field + suffix, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        func rejects(_ error: Any) -> Bool {
+            if let message = error as? String { return messageRejects(message) }
+            if let details = error as? [Any] { return !details.isEmpty && details.allSatisfy(rejects) }
+            guard let object = error as? [String: Any] else { return false }
+            if let detail = object["detail"] { return rejects(detail) }
+            let message = (object["message"] ?? object["msg"]) as? String ?? ""
+            var path = object["loc"] as? [Any]
+            if let param = object["param"] as? String { path = param.components(separatedBy: ".") }
+            if var path {
+                if path.first as? String == "body" { path.removeFirst() }
+                guard path.first as? String == "thinking" else { return false }
+                let code = (object["code"] ?? object["type"]) as? String ?? ""
+                let codes = ["unsupported_parameter", "unknown_parameter", "invalid_parameter", "unsupported_value",
+                             "invalid_value", "extra_forbidden", "literal_error", "enum", "value_error.extra"]
+                return codes.contains(code.lowercased()) || message.range(of: #"\b(?:unsupported|unrecognized|unknown|invalid|not (?:supported|allowed|permitted))\b"#,
+                    options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            return rejects(object["message"] ?? object["msg"] ?? "")
+        }
+        if let object = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) {
+            if let root = object as? [String: Any], let error = root["error"] { return rejects(error) }
+            return rejects(object)
+        }
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = text.first, !"{[<".contains(first), !text.contains(where: \.isNewline) else { return false }
+        return messageRejects(text)
+    }
+
+    private func observed(_ response: ProviderHTTPResponse, replay: [Data] = [], readError: Error? = nil) -> ProviderHTTPResponse {
         let type = response.headers.first { $0.key.lowercased() == "content-type" }?.value
         lock.withLock {
             last?.status = response.statusCode
@@ -211,8 +343,18 @@ final class CustomEndpointClient: ProviderHTTPClient, @unchecked Sendable {
         let repairedBody = AsyncThrowingStream<Data, Error> { continuation in
             let task = Task {
                 var repair = SSERepair()
+                var firstChunk = true
                 do {
+                    for chunk in replay where !chunk.isEmpty {
+                        self.keepError(chunk)
+                        continuation.yield(chunk)
+                    }
+                    if let readError { throw readError }
                     for try await chunk in body {
+                        if firstChunk, !chunk.isEmpty {
+                            ChatStepTiming.current?.record("model_http_first_chunk", "status=\(response.statusCode)")
+                            firstChunk = false
+                        }
                         guard streams else {
                             self.keepError(chunk)
                             continuation.yield(chunk)

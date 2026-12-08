@@ -2211,6 +2211,27 @@ final class ChatHarnessTests: XCTestCase {
         return (tool["content"] as? String) ?? json(tool)
     }
 
+    func testFastScreenModeUsesTheFirstPlansTitleWithoutASeparateRequest() async throws {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: ScreenDecisionSpeed.key)
+        defaults.set(true, forKey: ScreenDecisionSpeed.key)
+        defer { defaults.set(previous, forKey: ScreenDecisionSpeed.key) }
+        let server = try FakeCompletions(replies: [
+            FakeCompletions.tool("report_plan", ["steps": ["Read the fixture"], "currentStep": 1, "title": "First task"]),
+            FakeCompletions.text("Done."),
+            FakeCompletions.tool("report_plan", ["steps": ["Read a different fixture"], "currentStep": 1, "title": "Second task"]),
+            FakeCompletions.text("Done again."),
+        ])
+        let chat = chat(on: server, kind: .poki)
+        chat.newConversation()
+        defer { SessionStore.shared.delete(chat.sessionID) }
+        try await Self.ask(chat, "Read the first fixture")
+        try await Self.ask(chat, "Read the second fixture")
+        XCTAssertEqual(SessionStore.shared.session(chat.sessionID)?.autoName, "First task")
+        // The server counts title-only calls in its routing records even when it handles them separately.
+        XCTAssertEqual(server.requestHeaders.count, 4)
+    }
+
     /// The model's name for the task comes with its plan and is kept on the task's plan entry, where
     /// the task card reads its title ("Book a class", not the whole sentence that was asked). A
     /// sentence sent as the title is not taken. When the task ends, its entry also keeps how it ended.

@@ -259,6 +259,7 @@ final class PiLoop {
         self.inSplitView = inSplitView
         let gate = self.gate
         let endpoint = provider == .custom ? CustomEndpointClient(for: model, sessionID: sessionID) : nil
+        let fastRoute = ScreenDecisionSpeed.route(provider: provider, model: model)
         self.endpoint = endpoint
         let stall = self.stall
         let shelf = self.shelf
@@ -295,7 +296,9 @@ final class PiLoop {
                 } else if stall.record(call: "\(spec.name)\n\(arguments)", screen: answer.screen ?? answer.text) {
                     gate.end(.stuck)
                 }
-                return Self.result(answer)
+                var result = Self.result(answer)
+                if ScreenDecisionSpeed.isObservation(spec.name, answer) { result.details = AnyCodable(true) }
+                return result
             }
             if spec.name == "finish_task" {
                 return .finish(FinishToolCache(execute: execute))
@@ -341,7 +344,16 @@ final class PiLoop {
                 }
                 messages = Self.withoutRevokedPersonalContext(messages, offered: SensesContext.offeredNow)
                 var options = options
+                let route = ScreenDecisionSpeed.enabled(in: approvalStorage) && ScreenDecisionSpeed.followsObservation(transcript.messages)
+                    ? fastRoute : .standard
                 if let endpoint { options.httpClient = endpoint }
+                switch route {
+                case .sdkOff: options.reasoning = nil
+                case .customFlash:
+                    // Keep the original SDK effort for gateways that reject an explicit opt-out.
+                    if let endpoint { options.httpClient = endpoint.forFastScreenDecision() }
+                case .standard: break
+                }
                 if provider == .custom {
                     // PiSwift uses sessionId for both OpenCode's routing header and
                     // the OpenAI Responses prompt_cache_key. Generic compatible
@@ -367,11 +379,11 @@ final class PiLoop {
                         let onPayload = options.onPayload
                         options.onPayload = { payload in
                             let updated = try await onPayload?(payload)
-                            trace.record("model_request", "boundary=payload_ready bytes=\((updated ?? payload).json.utf8.count)")
+                            trace.record("model_request", "boundary=payload_ready screen_policy=\(route.rawValue)")
                             return updated
                         }
                     } else {
-                        trace.record("model_request", "boundary=provider_handoff")
+                        trace.record("model_request", "boundary=provider_handoff screen_policy=\(route.rawValue)")
                     }
                 }
                 if model.api == .googleGenerativeAI {
@@ -485,7 +497,8 @@ final class PiLoop {
                     return text.isEmpty ? nil : text
                 }
                 if !texts.isEmpty { timing?.firstOutput(.text, boundary: "message_end") }
-                timing?.record("model_complete", "stop=\(reply.stopReason.rawValue)")
+                let tokens = reply.usage.reasoning.map { " reasoning_tokens=\($0)" } ?? ""
+                timing?.record("model_complete", "stop=\(reply.stopReason.rawValue) input_tokens=\(reply.usage.input) output_tokens=\(reply.usage.output) cache_read_tokens=\(reply.usage.cacheRead)\(tokens)")
                 if !texts.isEmpty, checkCompletion == nil || reply.stopReason != .stop {
                     await MainActor.run { texts.forEach(onText) }
                 }
