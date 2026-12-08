@@ -59,12 +59,20 @@ enum ConnectorTools {
                 for (account, connector) in pending { group.addTask { await MCPSessions.shared.refresh(account, connector: connector) } }
             }
         }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await work.value }
-            group.addTask { try? await Task.sleep(for: .seconds(6)) }
-            await group.next()
-            group.cancelAll()
+        await waitForPreparation(work)
+    }
+
+    static func waitForPreparation(_ work: Task<Void, Never>, timeout: Duration = .seconds(6)) async {
+        // A task group still waits for a cancelled child awaiting work.value. Keep the refresh
+        // independent so its tools can arrive later, but finish this message's wait on time or cancel.
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let completed = Task { await work.value; continuation.finish() }
+        let deadline = Task {
+            try? await Task.sleep(for: timeout)
+            continuation.finish()
         }
+        defer { completed.cancel(); deadline.cancel() }
+        for await _ in stream {}
     }
 
     private static func agentTool(name: String, tool: McpTool, title: String, account: MCPConnectorAccount, connector: MCPConnector,

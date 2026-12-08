@@ -135,6 +135,14 @@ enum ModelCatalog {
         }
         guard let request else { throw provider == .chatgpt ? DiscoveryError.signIn : DiscoveryError.authentication }
         let (data, response) = try await URLSession.shared.data(for: request)
+        try Task.checkCancellation()
+        // A list requested with a previous API key must not replace the current account's list.
+        if provider != .chatgpt {
+            guard let current = self.request(provider, storage: storage),
+                  current.url == request.url, current.allHTTPHeaderFields == request.allHTTPHeaderFields else {
+                throw CancellationError()
+            }
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if provider == .chatgpt, status == 401 || status == 403 { throw DiscoveryError.signIn }
         guard (200..<300).contains(status) else { throw URLError(.badServerResponse) }

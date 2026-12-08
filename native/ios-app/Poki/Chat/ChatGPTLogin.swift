@@ -12,18 +12,122 @@ enum ChatGPTAccount {
         var errorDescription: String? { ChatGPTAccount.signInAgain }
     }
 
+    struct HTTPFailure: LocalizedError {
+        let statusCode: Int
+
+        var errorDescription: String? {
+            "(HTTP \(statusCode)): \(HTTPURLResponse.localizedString(forStatusCode: statusCode))"
+        }
+    }
+
+    struct NetworkFailure: LocalizedError {
+        let code: Int
+
+        var errorDescription: String? {
+            "(URLError \(code)): \(NSError(domain: NSURLErrorDomain, code: code).localizedDescription)"
+        }
+    }
+
     struct ResponsesClient: ProviderHTTPClient {
-        let transport: DefaultProviderHTTPClient
+        let transport: any ProviderHTTPClient
+        let sleep: @Sendable (TimeInterval) async throws -> Void
+
+        init(transport: any ProviderHTTPClient,
+             sleep: @escaping @Sendable (TimeInterval) async throws -> Void = {
+                 try await Task.sleep(for: .seconds($0))
+             }) {
+            self.transport = transport
+            self.sleep = sleep
+        }
 
         func send(_ request: URLRequest) async throws -> ProviderHTTPResponse {
             try await send(request, timeoutPolicy: .request)
         }
 
         func send(_ request: URLRequest, timeoutPolicy: ProviderHTTPTimeoutPolicy) async throws -> ProviderHTTPResponse {
-            let response = try await transport.send(request, timeoutPolicy: timeoutPolicy)
-            // PiSwift's Codex adapter keeps only the response body in its final error message.
-            if response.statusCode == 401 { throw SignInRequired() }
-            return response
+            var retries = 0
+            while true {
+                try Task.checkCancellation()
+                var retryAfter: TimeInterval?
+                do {
+                    let response = try await transport.send(request, timeoutPolicy: timeoutPolicy)
+                    if response.statusCode == 401 { throw SignInRequired() }
+                    guard (200..<300).contains(response.statusCode) else {
+                        retryAfter = Self.retryAfter(response.headers)
+                        throw HTTPFailure(statusCode: response.statusCode)
+                    }
+
+                    // Even an SSE comment may precede reasoning or a tool call. Once any body
+                    // bytes reach the adapter, replaying this request is no longer safe.
+                    var iterator = response.body.makeAsyncIterator()
+                    var first = try await iterator.next()
+                    while first?.isEmpty == true { first = try await iterator.next() }
+                    try Task.checkCancellation()
+                    return ProviderHTTPResponse(statusCode: response.statusCode, headers: response.headers,
+                                                body: Self.forward(first, remaining: iterator))
+                } catch {
+                    let failure = Self.safeFailure(error)
+                    guard retries < 2, request.httpBodyStream == nil, Self.retryable(failure) else { throw failure }
+                    if let retryAfter, retryAfter > 10 { throw failure }
+                    let delay = max(retries == 0 ? 0.5 : 1, retryAfter ?? 0)
+                    try await sleep(delay)
+                    try Task.checkCancellation()
+                    retries += 1
+                }
+            }
+        }
+
+        private static func forward(_ first: Data?, remaining: AsyncThrowingStream<Data, Error>.Iterator) -> AsyncThrowingStream<Data, Error> {
+            AsyncThrowingStream { continuation in
+                let task = Task {
+                    do {
+                        try Task.checkCancellation()
+                        if let first { continuation.yield(first) }
+                        var iterator = remaining
+                        while let chunk = try await iterator.next() {
+                            try Task.checkCancellation()
+                            continuation.yield(chunk)
+                        }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: safeFailure(error))
+                    }
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+        }
+
+        private static func safeFailure(_ error: Error) -> Error {
+            if Task.isCancelled || error is CancellationError { return CancellationError() }
+            if error is HTTPFailure || error is SignInRequired || error is NetworkFailure { return error }
+            var cause = error as NSError
+            for _ in 0..<8 {
+                if cause.domain == NSURLErrorDomain || cause.domain == "kCFErrorDomainCFNetwork" {
+                    if cause.code == URLError.cancelled.rawValue { return CancellationError() }
+                    return NetworkFailure(code: cause.code)
+                }
+                guard let underlying = cause.userInfo[NSUnderlyingErrorKey] as? Error else { break }
+                cause = underlying as NSError
+            }
+            return NetworkFailure(code: URLError.unknown.rawValue)
+        }
+
+        private static func retryable(_ error: Error) -> Bool {
+            if let failure = error as? HTTPFailure { return [408, 429, 502, 503, 504].contains(failure.statusCode) }
+            guard let failure = error as? NetworkFailure else { return false }
+            return [URLError.networkConnectionLost, .timedOut, .cannotConnectToHost,
+                    .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet].contains { $0.rawValue == failure.code }
+        }
+
+        private static func retryAfter(_ headers: [String: String]) -> TimeInterval? {
+            guard let raw = headers.first(where: { $0.key.caseInsensitiveCompare("Retry-After") == .orderedSame })?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+            if let seconds = TimeInterval(raw) { return seconds.isFinite && seconds >= 0 ? seconds : nil }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            return formatter.date(from: raw).map { max(0, $0.timeIntervalSinceNow) }
         }
     }
 

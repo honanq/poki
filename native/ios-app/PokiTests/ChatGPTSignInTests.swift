@@ -80,15 +80,65 @@ final class ChatGPTSignInTests: XCTestCase {
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         try await withIsolatedServices {
             try await withSharedCodexSignIn("e30.\(payload).fixture") {
-                for (status, expected) in [
-                    (401, "Sign in to ChatGPT again. Open Settings, then Models."),
-                    (403, "ChatGPT, the request failed.")
-                ] {
-                    ModelServerStub.answer = (status, #"{"error":{"message":"Unauthorized"}}"#)
+                for status in [400, 401, 403, 429, 502, 503] {
+                    ModelServerStub.answer = (status, #"{"error":{"message":"private-body Authorization: Bearer test-secret; Cookie: session=test-cookie","access_token":"test-access","refresh_token":"test-refresh"}}"#)
                     ModelServerStub.recordedReset()
                     let outcome = try await runTextRequest()
-                    XCTAssertEqual(ModelServerStub.requests.compactMap(\.url?.path), ["/backend-api/codex/responses"])
-                    XCTAssertEqual(outcome, .failed(expected), "HTTP \(status)")
+                    guard case .failed(let message) = outcome else {
+                        XCTFail("Expected an HTTP \(status) failure, got \(outcome)")
+                        continue
+                    }
+                    if status == 401 {
+                        XCTAssertEqual(message, "Sign in to ChatGPT again. Open Settings, then Models.")
+                    } else {
+                        XCTAssertTrue(message.contains("HTTP \(status)"), message)
+                    }
+                    for secret in ["private-body", "test-secret", "test-cookie", "test-access", "test-refresh"] {
+                        XCTAssertFalse(message.contains(secret), "The server body must stay private")
+                    }
+                }
+            }
+        }
+    }
+
+    func testRecoveredReplyAndNetworkFailureReachTheOwnerPrivately() async throws {
+        let expiry = Int(Date().addingTimeInterval(3600).timeIntervalSince1970)
+        let claims = Data("""
+        {"exp":\(expiry),"https://api.openai.com/auth":{"chatgpt_account_id":"fixture-account"}}
+        """.utf8)
+        let payload = claims.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        try await withIsolatedServices {
+            try await withSharedCodexSignIn("e30.\(payload).fixture") {
+                let reply = FakeCompletions.responsesText("OK")
+                ModelServerStub.responder = { _, _ in
+                    if ModelServerStub.requests.count == 1 {
+                        return (503, "application/json", "private upstream body")
+                    }
+                    return (200, "text/event-stream", reply)
+                }
+                var delivered: [String] = []
+                let recovered = try await runTextRequest { delivered.append($0) }
+                XCTAssertEqual(recovered, .done)
+                XCTAssertEqual(delivered, ["OK"])
+                XCTAssertEqual(ModelServerStub.requests.count, 2)
+                ModelServerStub.responder = nil
+
+                for code in [-1005, -1001] {
+                    let event: [String: Any] = ["type": "error", "code": "transport_error",
+                                               "message": "(URLError \(code)): Authorization: Bearer test-private-credential; Cookie: test-private-cookie"]
+                    let json = try JSONSerialization.data(withJSONObject: event)
+                    ModelServerStub.answer = (200, "data: \(String(decoding: json, as: UTF8.self))\n\n")
+                    ModelServerStub.recordedReset()
+                    let outcome = try await runTextRequest()
+                    guard case .failed(let message) = outcome else {
+                        XCTFail("Expected a network failure, got \(outcome)")
+                        continue
+                    }
+                    XCTAssertTrue(message.contains("URLError \(code)"), message)
+                    XCTAssertFalse(message.contains("test-private-credential"))
+                    XCTAssertFalse(message.contains("test-private-cookie"))
+                    XCTAssertEqual(ModelServerStub.requests.count, 1, "An error in a received stream must not replay the request")
                 }
             }
         }
@@ -200,12 +250,12 @@ final class ChatGPTSignInTests: XCTestCase {
         }
     }
 
-    private func runTextRequest() async throws -> PiLoop.Outcome {
+    private func runTextRequest(onText: @escaping @MainActor (String) -> Void = { _ in }) async throws -> PiLoop.Outcome {
         let modelID = try XCTUnwrap(ModelProvider.chatgpt.models.first?.id)
         let model = try XCTUnwrap(ModelProvider.chatgpt.piModel(modelID))
         let loop = PiLoop(provider: .chatgpt, model: model, tools: []) { _ in
             .init(text: "No tools.", jpeg: nil, isError: true)
         }
-        return await loop.run("Reply with OK.", instructions: "Be brief.", maxTurns: 1) { _ in }
+        return await loop.run("Reply with OK.", instructions: "Be brief.", maxTurns: 1, onText: onText)
     }
 }

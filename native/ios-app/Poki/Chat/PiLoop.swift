@@ -136,8 +136,109 @@ final class PiLoop {
             return sessionID
         case .custom:
             return URL(string: model.baseUrl)?.host?.lowercased() == "api.openai.com" ? sessionID : nil
-        case .anthropic, .deepseek, .gemini, .openrouter:
+        case .deepseek:
+            // DeepSeek caches matching prefixes automatically, without a session key.
+            // Its Chat Completions API does not document OpenAI's prompt_cache_key.
+            // https://api-docs.deepseek.com/guides/kv_cache/
             return nil
+        case .anthropic, .gemini, .openrouter:
+            return nil
+        }
+    }
+
+    /// Batch tool text in groups of four. Keep the current observation and a more recently
+    /// retrieved screenshot, updating images on each request. Evict call/result pairs together.
+    private nonisolated static func windowedToolResults(_ messages: [PiSwiftAI.Message]) -> [PiSwiftAI.Message] {
+        let results = messages.enumerated().compactMap { index, message -> (index: Int, result: ToolResultMessage)? in
+            if case .toolResult(let result) = message { return (index, result) }
+            return nil
+        }
+        guard !results.isEmpty else { return messages }
+        let batchSize = 4
+        let fullStart = (max(0, results.count - batchSize) / batchSize) * batchSize
+        let briefStart = max(0, fullStart - batchSize)
+        var evicted = Set(results.prefix(briefStart).map(\.index))
+        var abbreviated = Set(results[briefStart..<fullStart].map(\.index))
+        func isImage(_ block: ContentBlock) -> Bool {
+            if case .image = block { return true }
+            return false
+        }
+        var keptScreenshots = Set<Int>()
+        for (index, result) in results.reversed() where result.content.contains(where: isImage) {
+            if result.toolName == "get_screenshot", keptScreenshots.isEmpty { keptScreenshots.insert(index) }
+            if result.toolName == "look" || result.toolName == "do" {
+                keptScreenshots.insert(index)
+                break
+            }
+        }
+        for index in keptScreenshots where evicted.remove(index) != nil { abbreviated.insert(index) }
+
+        // Keep recent decisions verbatim, with their original calls and scope. Beyond the window,
+        // pin at most one success and one error per decision tool at the stable batch boundary.
+        var decisionTools: [Bool: Set<String>] = [:]
+        for (index, result) in results.prefix(fullStart + batchSize).reversed() {
+            switch result.toolName {
+            case Harness.confirmationName, "ask_user", "finish_task":
+                if decisionTools[result.isError, default: []].insert(result.toolName).inserted {
+                    evicted.remove(index)
+                }
+                if !evicted.contains(index) { abbreviated.remove(index) }
+            default: continue
+            }
+        }
+
+        var pending: [String: [(message: Int, block: Int)]] = [:]
+        var evictedCalls: [Int: Set<Int>] = [:]
+        for (index, message) in messages.enumerated() {
+            switch message {
+            case .assistant(let assistant):
+                for (blockIndex, block) in assistant.content.enumerated() {
+                    if case .toolCall(let call) = block { pending[call.id, default: []].append((index, blockIndex)) }
+                }
+            case .toolResult(let result):
+                guard let call = pending[result.toolCallId]?.first else { continue }
+                pending[result.toolCallId]?.removeFirst()
+                if evicted.contains(index) { evictedCalls[call.message, default: []].insert(call.block) }
+            default:
+                break
+            }
+        }
+        return messages.enumerated().compactMap { index, message in
+            switch message {
+            case .assistant(var assistant):
+                if let removed = evictedCalls[index] {
+                    let content = assistant.content.enumerated().filter { !removed.contains($0.offset) }.map(\.element)
+                    guard content.contains(where: { block in
+                        switch block {
+                        case .toolCall: return true
+                        case .text(let text): return !text.text.isEmpty
+                        default: return false
+                        }
+                    }) else { return nil }
+                    assistant.content = content
+                }
+                return .assistant(assistant)
+            case .toolResult(var result):
+                if evicted.contains(index) { return nil }
+                if !keptScreenshots.contains(index), ["look", "do", "get_screenshot"].contains(result.toolName) {
+                    result.content.removeAll(where: isImage)
+                }
+                if abbreviated.contains(index) {
+                    let text = result.content.compactMap { block -> String? in
+                        if case .text(let text) = block { return text.text }
+                        return nil
+                    }.joined(separator: "\n")
+                    let brief = text.count > 512
+                        ? String(text.prefix(384)) + "\n[Older tool output abbreviated]\n" + String(text.suffix(128))
+                        : text
+                    let images = keptScreenshots.contains(index) ? result.content.filter(isImage) : []
+                    result.content = [.text(TextContent(text: brief))] + images
+                    result.details = nil
+                }
+                return .toolResult(result)
+            default:
+                return message
+            }
         }
     }
 
@@ -229,32 +330,7 @@ final class PiLoop {
                     guard case .toolResult(let result) = message else { return message }
                     return .toolResult(grants.validated(result, revision: revision))
                 }
-                let isPicture: (ContentBlock) -> Bool = { block in
-                    if case .image = block { return true }
-                    return false
-                }
-                var keptObservationPicture = false
-                var keptRetrievedPicture = false
-                for index in messages.indices.reversed() {
-                    guard case .toolResult(var result) = messages[index] else { continue }
-                    let keep: Bool
-                    switch result.toolName {
-                    case "look", "do":
-                        guard result.content.contains(where: isPicture) else { continue }
-                        keep = !keptObservationPicture
-                        keptObservationPicture = true
-                    case "get_screenshot":
-                        guard result.content.contains(where: isPicture) else { continue }
-                        keep = !keptObservationPicture && !keptRetrievedPicture
-                        keptRetrievedPicture = true
-                    default:
-                        continue
-                    }
-                    if !keep {
-                        result.content.removeAll(where: isPicture)
-                        messages[index] = .toolResult(result)
-                    }
-                }
+                messages = Self.windowedToolResults(messages)
                 if let index = messages.indices.first, case .system(var system) = messages[index],
                    case .text(let text) = system.content {
                     system.content = .text(Harness.historyInstructions(text, allowed: allowed))
@@ -277,6 +353,12 @@ final class PiLoop {
                         model: model, sessionId: sessionID, headers: options.headers)
                     options.sessionId = Self.sessionCacheKey(for: provider, model: model, sessionID: sessionID)
                 }
+                if model.api == .googleGenerativeAI {
+                    options.httpClient = GeminiRetryTransport(
+                        underlying: options.httpClient ?? DefaultProviderHTTPClient(env: options.env))
+                    options.maxRetries = 2
+                    options.maxRetryDelayMs = 60_000
+                }
                 if provider.signsIn, model.provider == "openai-codex" {
                     options.httpClient = ChatGPTAccount.ResponsesClient(transport: DefaultProviderHTTPClient(env: options.env))
                 }
@@ -291,6 +373,9 @@ final class PiLoop {
                     } else {
                         trace.record("model_request", "boundary=provider_handoff")
                     }
+                }
+                if model.api == .googleGenerativeAI {
+                    return try streamGeminiWithRetry(model: model, context: Context(messages: messages), options: options)
                 }
                 return try streamSimple(model: model, context: Context(messages: messages), options: options)
             },
@@ -518,6 +603,14 @@ final class PiLoop {
         if provider.signsIn {
             if ConnectionCheck.statusIn(message) == 401 || message.contains(ChatGPTAccount.signInAgain) {
                 return ChatGPTAccount.signInAgain
+            }
+            if let status = ConnectionCheck.statusIn(message) {
+                let summary = ChatGPTAccount.HTTPFailure(statusCode: status).localizedDescription
+                return AppLocalization.text(LocalizedStringResource("\(provider.name), \(summary)"))
+            }
+            if let match = message.firstMatch(of: #/\(URLError (-\d+)\)/#), let code = Int(match.1) {
+                let summary = ChatGPTAccount.NetworkFailure(code: code).localizedDescription
+                return AppLocalization.text(LocalizedStringResource("\(provider.name), \(summary)"))
             }
             return AppLocalization.text(LocalizedStringResource("\(provider.name), \(AppLocalization.text("the request failed."))"))
         }
