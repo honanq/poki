@@ -1,6 +1,6 @@
 Package: com.honanq.pokiautod
 Name: Poki Automation
-Version: 0.1.1
+Version: 0.1.2
 Architecture: iphoneos-arm
 Description: Lets Poki drive an iPhone on iOS 17 through icli, with no computer, pairing file or developer disk image
 Depends: firmware (>= 15.0), launchctl, com.icli.icli (>= 0.11.0)

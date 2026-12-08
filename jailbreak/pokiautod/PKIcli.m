@@ -1,12 +1,108 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static double PKMonotonicSeconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+// EOF can precede process exit, so both share the same deadline.
+static int PKCollectIcli(pid_t pid, int fd, double seconds,
+                         void (*append)(void *, const char *, size_t), void *context, bool *timedOut) {
+    double deadline = PKMonotonicSeconds() + seconds;
+    struct pollfd watch = {fd, POLLIN, 0};
+    int exitCheckMs = 1;
+    int status;
+    char chunk[16384];
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+        for (;;) {
+            double leftMs = (deadline - PKMonotonicSeconds()) * 1000;
+            if (!(leftMs > 0)) { *timedOut = true; break; }
+            int waitMs = leftMs >= INT_MAX ? INT_MAX : (int)leftMs + 1;
+            if (watch.fd >= 0) {
+                ssize_t got = read(fd, chunk, sizeof(chunk));
+                if (got > 0) { append(context, chunk, (size_t)got); continue; }
+                if (got == 0) { watch.fd = -1; continue; }
+                if (errno == EINTR) continue;
+                if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+            } else {
+                pid_t waited = waitpid(pid, &status, WNOHANG);
+                if (waited == pid) {
+                    if (WIFEXITED(status)) return WEXITSTATUS(status);
+                    if (WIFSIGNALED(status)) return 1;
+                    continue;
+                }
+                if (waited < 0) {
+                    if (errno == EINTR) continue;
+                    return 1;
+                }
+                if (waitMs > exitCheckMs) waitMs = exitCheckMs;
+                if (exitCheckMs < 8) exitCheckMs *= 2;
+            }
+            if (poll(&watch, 1, waitMs) < 0 && errno != EINTR) break;
+        }
+    }
+    kill(pid, SIGKILL);
+    for (;;) {
+        pid_t waited = waitpid(pid, &status, 0);
+        if (waited == pid && (WIFEXITED(status) || WIFSIGNALED(status))) break;
+        if (waited < 0 && errno != EINTR) break;
+    }
+    return *timedOut ? 124 : 1;
+}
+
+#ifdef __APPLE__
+#include <spawn.h>
+extern char **environ;
+
+static int PKSpawnIcli(const char *path, char **argv, pid_t *pid, int *readFD) {
+    int fds[2];
+    if (pipe(fds) < 0) return errno;
+    posix_spawn_file_actions_t actions;
+    int rc = posix_spawn_file_actions_init(&actions);
+    if (rc == 0) {
+        // Preserve an open, inheritable stdin (including launchd's /dev/null).
+        if (fds[0] != STDIN_FILENO) {
+            int stdinFlags = fcntl(STDIN_FILENO, F_GETFD);
+            if (stdinFlags < 0) rc = errno;
+            else if (!(stdinFlags & FD_CLOEXEC)) rc = posix_spawn_file_actions_addinherit_np(&actions, STDIN_FILENO);
+        }
+        if (rc == 0) rc = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+        if (rc == 0) rc = posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+        if (rc == 0 && fds[1] > STDERR_FILENO) rc = posix_spawn_file_actions_addclose(&actions, fds[1]);
+        posix_spawnattr_t attr;
+        if (rc == 0 && (rc = posix_spawnattr_init(&attr)) == 0) {
+            // Concurrent spawns must never inherit another command's pipe writer.
+            rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+            if (rc == 0) rc = posix_spawn(pid, path, &actions, &attr, argv, environ);
+            posix_spawnattr_destroy(&attr);
+        }
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(fds[1]);
+    if (rc == 0) *readFD = fds[0];
+    else close(fds[0]);
+    return rc;
+}
+#endif
+
+#ifdef __OBJC__
 #import "PKIcli.h"
-#import <errno.h>
-#import <poll.h>
-#import <signal.h>
-#import <spawn.h>
-#import <sys/wait.h>
+#import "PKReadGate.h"
 #import <mach-o/dyld.h>
 
-extern char **environ;
+static void PKAppendIcliOutput(void *context, const char *bytes, size_t length) {
+    [(__bridge NSMutableData *)context appendBytes:bytes length:length];
+}
 
 @implementation PKIcli
 
@@ -55,57 +151,43 @@ extern char **environ;
 + (NSDictionary *)run:(NSArray<NSString *> *)args timeout:(NSTimeInterval)seconds {
     NSString *path = [self path];
     if (!path) return @{@"_exit": @127, @"error": @"icli_not_found", @"message": @"icli was not found under the jailbreak root"};
-    @synchronized (self) {
-        NSUInteger count = args.count;
-        char **argv = calloc(count + 2, sizeof(char *));
-        argv[0] = strdup("icli");
-        for (NSUInteger i = 0; i < count; i++) argv[i + 1] = strdup(args[i].UTF8String);
-        int fds[2] = {-1, -1};
-        int rc = pipe(fds);
-        pid_t pid = 0;
-        if (rc == 0) {
-            posix_spawn_file_actions_t actions;
-            posix_spawn_file_actions_init(&actions);
-            posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
-            posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
-            posix_spawn_file_actions_addclose(&actions, fds[0]);
-            posix_spawn_file_actions_addclose(&actions, fds[1]);
-            rc = posix_spawn(&pid, path.fileSystemRepresentation, &actions, NULL, argv, environ);
-            posix_spawn_file_actions_destroy(&actions);
-            close(fds[1]);
+    NSUInteger count = args.count;
+    char **argv = calloc(count + 2, sizeof(char *));
+    if (!argv) return @{@"_exit": @126, @"error": @"spawn_failed", @"message": @"could not allocate arguments"};
+    for (NSUInteger i = 0; i <= count; i++) {
+        const char *argument = i == 0 ? "icli" : args[i - 1].UTF8String;
+        argv[i] = argument ? strdup(argument) : NULL;
+        if (!argv[i]) {
+            for (NSUInteger j = 0; j < i; j++) free(argv[j]);
+            free(argv);
+            return @{@"_exit": @126, @"error": @"spawn_failed", @"message": @"could not prepare arguments"};
         }
+    }
+    static PKReadGate gate = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER};
+    PKCommandAccess access = PKAccessFor(count, (const char *const *)(argv + 1));
+    double queued = PKMonotonicSeconds();
+    PKEnter(&gate, access);
+    double began = PKMonotonicSeconds();
+    @try {
+        int readFD;
+        pid_t pid;
+        int rc = PKSpawnIcli(path.fileSystemRepresentation, argv, &pid, &readFD);
         for (NSUInteger i = 0; i <= count; i++) free(argv[i]);
         free(argv);
         if (rc != 0) {
-            if (fds[0] >= 0) close(fds[0]);
             return @{@"_exit": @126, @"error": @"spawn_failed", @"message": [NSString stringWithFormat:@"could not start icli (%d)", rc]};
         }
         NSMutableData *out = [NSMutableData data];
-        NSTimeInterval deadline = [NSDate timeIntervalSinceReferenceDate] + seconds;
-        BOOL timedOut = NO;
-        char chunk[16384];
-        for (;;) {
-            NSTimeInterval left = deadline - [NSDate timeIntervalSinceReferenceDate];
-            if (left <= 0) { timedOut = YES; break; }
-            struct pollfd watch = {fds[0], POLLIN, 0};
-            int ready = poll(&watch, 1, (int)(left * 1000));
-            if (ready < 0 && errno == EINTR) continue;
-            if (ready == 0) { timedOut = YES; break; }
-            if (ready < 0) break;
-            ssize_t got = read(fds[0], chunk, sizeof(chunk));
-            if (got <= 0) break;
-            [out appendBytes:chunk length:(NSUInteger)got];
-        }
-        close(fds[0]);
-        if (timedOut) kill(pid, SIGKILL);
-        int status = 0;
-        waitpid(pid, &status, 0);
-        int code = timedOut ? 124 : (WIFEXITED(status) ? WEXITSTATUS(status) : 1);
-        NSString *text = [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding] ?: @"";
-        NSRange brace = [text rangeOfString:@"{"];
+        bool timedOut = false;
+        int code = PKCollectIcli(pid, readFD, seconds, PKAppendIcliOutput, (__bridge void *)out, &timedOut);
+        close(readFD);
+        // A screenshot is already UTF-8 JSON. Do not transcode the entire base64 payload twice.
+        const char *bytes = out.bytes;
+        const char *brace = out.length ? memchr(bytes, '{', out.length) : NULL;
         id parsed = nil;
-        if (brace.location != NSNotFound) {
-            NSData *json = [[text substringFromIndex:brace.location] dataUsingEncoding:NSUTF8StringEncoding];
+        if (brace) {
+            NSUInteger offset = (NSUInteger)(brace - bytes);
+            NSData *json = offset ? [out subdataWithRange:NSMakeRange(offset, out.length - offset)] : out;
             parsed = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
         }
         BOOL isDictionary = [parsed isKindOfClass:[NSDictionary class]];
@@ -115,11 +197,20 @@ extern char **environ;
             result[@"error"] = @"timeout";
             result[@"message"] = @"icli did not finish in time";
         } else if (!isDictionary && code != 0) {
+            NSString *text = [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding] ?: @"";
             result[@"error"] = @"failed";
             result[@"message"] = text.length > 200 ? [text substringToIndex:200] : text;
         }
         return result;
+    } @finally {
+        PKLeave(&gate, access);
+        double ended = PKMonotonicSeconds();
+        if (ended - queued >= 0.5) {
+            NSString *kind = access == PKPicture ? @"picture" : (access == PKSceneRead ? @"scene" : @"exclusive");
+            NSLog(@"[pokiautod] %@ queue_ms=%.0f work_ms=%.0f", kind, (began - queued) * 1000, (ended - began) * 1000);
+        }
     }
 }
 
 @end
+#endif

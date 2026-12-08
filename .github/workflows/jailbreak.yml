@@ -24,6 +24,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test read concurrency and subprocess I/O
+        working-directory: jailbreak/pokiautod
+        run: |
+          clang -std=c11 -O2 -Wall -Wextra -Werror -pthread tests/read-gate.c -o "$RUNNER_TEMP/poki-read-gate"
+          "$RUNNER_TEMP/poki-read-gate"
+          clang -std=c11 -O2 -Wall -Wextra -Werror tests/icli-io.c -o "$RUNNER_TEMP/poki-icli-io"
+          "$RUNNER_TEMP/poki-icli-io"
+          clang -fobjc-arc -framework Foundation PKTranslate.m tests/source-xml.m -o "$RUNNER_TEMP/poki-source-xml"
+          "$RUNNER_TEMP/poki-source-xml"
+
       - name: Setup Theos (roothide)
         shell: bash
         run: |

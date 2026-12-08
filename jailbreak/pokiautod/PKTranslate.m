@@ -59,15 +59,34 @@
 // XML attribute text in single quotes: escaped, and without the control characters XML refuses.
 + (NSString *)attribute:(id)value {
     NSString *text = [value isKindOfClass:[NSString class]] ? value : (value ? [NSString stringWithFormat:@"%@", value] : @"");
-    text = [text stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
-    text = [text stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
-    text = [text stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
-    text = [text stringByReplacingOccurrencesOfString:@"'" withString:@"&apos;"];
+    static NSCharacterSet *escaped;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableCharacterSet *characters = [[NSCharacterSet characterSetWithRange:NSMakeRange(0, 0x20)] mutableCopy];
+        [characters removeCharactersInString:@"\t\n"];
+        [characters addCharactersInString:@"&<>'"];
+        escaped = [characters copy];
+    });
+    NSRange hit = [text rangeOfCharacterFromSet:escaped];
+    if (hit.location == NSNotFound) return text;
+
     NSMutableString *clean = [NSMutableString stringWithCapacity:text.length];
-    for (NSUInteger i = 0; i < text.length; i++) {
-        unichar c = [text characterAtIndex:i];
-        if (c >= 0x20 || c == 0x9 || c == 0xA) [clean appendFormat:@"%C", c];
+    NSUInteger offset = 0;
+    while (hit.location != NSNotFound) {
+        if (hit.location > offset) {
+            [clean appendString:[text substringWithRange:NSMakeRange(offset, hit.location - offset)]];
+        }
+        switch ([text characterAtIndex:hit.location]) {
+            case '&': [clean appendString:@"&amp;"]; break;
+            case '<': [clean appendString:@"&lt;"]; break;
+            case '>': [clean appendString:@"&gt;"]; break;
+            case '\'': [clean appendString:@"&apos;"]; break;
+            default: break;  // Discard the same control characters as the legacy source.
+        }
+        offset = NSMaxRange(hit);
+        hit = [text rangeOfCharacterFromSet:escaped options:0 range:NSMakeRange(offset, text.length - offset)];
     }
+    if (offset < text.length) [clean appendString:[text substringFromIndex:offset]];
     return clean;
 }
 
