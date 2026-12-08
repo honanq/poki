@@ -344,7 +344,7 @@ final class Computer: @unchecked Sendable {
 
         // What to list: the elements without repeats, and in a full read the text inside collapsed ones.
         var shown = treeRead ? lean(visible, full: full) : []
-        let collapsed = Set(shown.filter { isCollapsed($0, in: reading.elements) }.map(\.node))
+        let collapsed = collapsedNodes(shown, in: reading.elements)
         // A web view with nothing of its page in the tree is read from the picture in every look.
         let emptyWeb = shown.contains { $0.type == "WebView" && collapsed.contains($0.node) }
         if full || emptyWeb, !collapsed.isEmpty, let png = reading.png, size != nil {

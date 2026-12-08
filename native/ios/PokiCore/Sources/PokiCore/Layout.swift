@@ -154,9 +154,27 @@ func lean(_ elements: [Element], full: Bool) -> [Element] {
 
 /// One element that says a lot and has nothing listed inside it: an app collapsed a cell (a post with
 /// its buttons) into one element, so its parts cannot be named.
-func isCollapsed(_ e: Element, in all: [Element]) -> Bool {
-    guard !e.fromPicture, e.text.count >= 60 || e.type == "WebView", e.frame.height >= 40, !["StaticText", "TextView", "TextField", "SecureTextField", "Keyboard"].contains(e.type) else { return false }
-    return !all.contains { e.contains($0) && !$0.text.isEmpty }
+func collapsedNodes(_ shown: [Element], in all: some Sequence<Element>) -> Set<Int> {
+    // The parsers emit document order and the listing filters preserve it. Keep the first
+    // nonempty descendant for nested candidates that may need to inspect it too.
+    var tree = all.makeIterator()
+    var next = tree.next()
+    var collapsed = Set<Int>()
+    candidates: for e in shown {
+        guard !e.fromPicture, e.frame.height >= 40, !["StaticText", "TextView", "TextField", "SecureTextField", "Keyboard"].contains(e.type),
+              e.type == "WebView" || e.text.count >= 60 else { continue }
+        // The jailbreak runner returns a flat tree. A leaf cannot have a text-bearing descendant.
+        if e.end == e.node {
+            collapsed.insert(e.node)
+            continue
+        }
+        while let child = next, child.node <= e.end {
+            if e.contains(child), !child.text.isEmpty { continue candidates }
+            next = tree.next()
+        }
+        collapsed.insert(e.node)
+    }
+    return collapsed
 }
 
 /// One element with no part in the tree that covers a third of the screen or more: Photos' Library
