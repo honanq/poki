@@ -127,6 +127,8 @@ public struct Reading: Sendable {
     fileprivate mutating func use(_ capture: ScreenCapture) {
         png = capture.data
         screenshotCompanion = capture.companion
+        firstPictureStartedAt = capture.startedAt
+        firstPictureAt = capture.finishedAt
     }
 }
 
@@ -313,7 +315,6 @@ extension Runner {
     func read(timeout: Double, extra: Double = 0, wantPicture: Bool = true, format: String = "json", callEnds: Double? = nil,
               allowHostPicture: Bool = true, workspace: Bool = false, appAfterSource: Bool = false) async -> Reading {
         let started = now()
-        let pictureAt = LockedBox<Double?>(nil)
         // After a read that timed out, the next asks for half the tree's depth (a huge tree is what
         // takes long); a read that came fast restores the full depth for the one after it.
         let wanted = nextLimits.value
@@ -325,7 +326,6 @@ extension Runner {
             } catch { return .failure(error) }
         }()
         async let picturePart: Result<ScreenCapture, Error>? = wantPicture ? {
-            defer { pictureAt.value = now() }
             do { return .success(try await self.captureScreen(timeout: timeout)) } catch { return .failure(error) }
         }() : nil
         // A runner already busy when the read starts is likely to give no picture in time: the
@@ -334,8 +334,12 @@ extension Runner {
         // Up to 6 s: a look under a wedged runner waited 18 s for it in the gym, and an answer at
         // 6 s with the picture and the runner's state keeps the model moving.
         let hostTimeNow = callEnds.map { Swift.max(1.5, Swift.min(6, $0 - now() - 0.5)) } ?? 6
-        let hostEarly: Task<Data?, Never>? = wantPicture && allowHostPicture && busyWith != nil && screenshotFallback != nil
-            ? Task { [fallback = screenshotFallback!] in (try? await withDeadline(hostTimeNow, "the host's screenshot") { await fallback() }) ?? nil }
+        let hostEarly: Task<ScreenCapture?, Never>? = wantPicture && allowHostPicture && busyWith != nil && screenshotFallback != nil
+            ? Task { [fallback = screenshotFallback!] in
+                let began = now()
+                guard let data = try? await withDeadline(hostTimeNow, "the host's screenshot", { await fallback() }) else { return nil }
+                return ScreenCapture(data: data, companion: nil, startedAt: began, finishedAt: now())
+            }
             : nil
         var reading = Reading()
         var treeCame = false
@@ -388,8 +392,6 @@ extension Runner {
         switch await picturePart {
         case .success(let capture)?:
             reading.use(capture)
-            reading.firstPictureStartedAt = capture.startedAt
-            reading.firstPictureAt = pictureAt.value ?? capture.finishedAt
         case .failure(let e)?:
             // The tree came (on a second try, from a runner that was busy or new) but the picture
             // taken beside the first try did not: the runner gives it now (seen in the gym). Else
@@ -398,11 +400,9 @@ extension Runner {
             let readLeft = started + timeout + extra - now()
             if treeCame, readLeft > 0.4, let again = try? await captureScreen(timeout: min(1.5, readLeft)) {
                 reading.use(again)
-                reading.firstPictureStartedAt = again.startedAt
-                reading.firstPictureAt = again.finishedAt
                 reading.notes.append("the screenshot came on the second try (the first: \(e))")
-            } else if let early = hostEarly, let png = await early.value {
-                reading.png = png
+            } else if let early = hostEarly, let capture = await early.value {
+                reading.use(capture)
                 reading.notes.append("screenshot: taken apart from the runner, started beside its own (the runner gave none: \(e))")
             } else if allowHostPicture, let fallback = screenshotFallback {
                 // The answer says what became of the host's path, so a missing picture can be traced.
@@ -414,7 +414,7 @@ extension Runner {
                 do { hostResult = .success(try await withDeadline(hostTime, "the host's screenshot") { await fallback() }) } catch { hostResult = .failure(error) }
                 switch hostResult {
                 case .success(let png?):
-                    reading.png = png
+                    reading.use(ScreenCapture(data: png, companion: nil, startedAt: began, finishedAt: now()))
                     reading.notes.append("screenshot: taken apart from the runner (the runner gave none: \(e))")
                 case .success(nil):
                     reading.notes.append("no screenshot: \(e); the host's own path gave none either (\(Int(((now() - began) * 1000).rounded())) ms)")
@@ -429,7 +429,7 @@ extension Runner {
         // The tree and the picture are one moment: when the tree came well after the picture (a slow
         // snapshot while the screen moved on), the picture is taken again so the frames and the
         // pixels agree (seen on the phone: a tree of the inside of a chat with a picture of the list).
-        if treeCame, reading.png != nil, let at = pictureAt.value, treeAt - at > Self.pictureLagLimit, started + timeout - now() > 0.4 {
+        if treeCame, let at = reading.firstPictureAt, treeAt - at > Self.pictureLagLimit, started + timeout - now() > 0.4 {
             if let first = reading.png, let again = try? await captureScreen(timeout: min(1.5, started + timeout - now())) {
                 reading.use(again)
                 reading.notes.append("the picture was taken again after the tree, which came \(Int(((treeAt - at) * 1000).rounded())) ms later than the first picture")

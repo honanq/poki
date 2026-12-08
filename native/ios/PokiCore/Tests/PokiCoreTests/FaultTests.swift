@@ -928,6 +928,23 @@ final class ShopTestTests: XCTestCase {
         XCTAssertTrue(result.text.contains("the picture was taken again after the tree"), result.text)
     }
 
+    func testSlowTreeDoesNotCauseAThirdCaptureAfterASuccessfulRetry() async throws {
+        let (core, wda, _) = makeCore()
+        let shots = LockedBox(0)
+        wda.delay("GET /source", 0.9)
+        wda.set("GET /screenshot") { _ in
+            let index = shots.update { $0 += 1; return $0 }
+            if index == 1 { return (500, ["value": ["error": "unknown error", "message": "fixture unavailable"]]) }
+            return (200, ["value": .string(Data("image-\(index)".utf8).base64EncodedString())])
+        }
+        let read = await core.runner.read(timeout: 3, allowHostPicture: false)
+        XCTAssertEqual(shots.value, 2)
+        XCTAssertEqual(read.png, Data("image-2".utf8))
+        let treeTime = try XCTUnwrap(read.treeAt)
+        let pictureStart = try XCTUnwrap(read.firstPictureStartedAt)
+        XCTAssertGreaterThanOrEqual(pictureStart, treeTime)
+    }
+
     func testTheHomeScreenIsNamedAndANewScreenSaysItsNumbersStartAgain() async {
         let (core, wda, _) = makeCore()
         _ = await core.call("look", [:])

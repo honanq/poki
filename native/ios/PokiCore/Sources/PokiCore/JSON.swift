@@ -25,7 +25,7 @@ public enum JSON: Equatable, Sendable {
         default: return nil
         }
     }
-    public var int: Int? { double.map { Int($0) } }
+    public var int: Int? { double.flatMap { Int(exactly: $0.rounded(.towardZero)) } }
     public var bool: Bool? {
         switch self {
         case .bool(let b): return b

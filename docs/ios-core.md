@@ -288,11 +288,14 @@ Each answer is facts only: the app in front, numbered elements, what each action
   what is outside the list. Only an element with no part on the screen, or a point off it, is
   `not_hittable`, and nothing is sent then.
 - **Gestures.** `swipe` is a quick flick inside the biggest list on screen (or `in: n`), clear of bars
-  and anything drawn across it, away from the screen's system edges. `drag` moves at its own speed
-  (`ms`, default 400) and rests 150 ms before lifting, so the list stops where the finger stops
-  (`hold_ms` first to pick something up). `scroll_to` uses resting drags and counts a target under a
-  bar as not there yet. All three use WDA's `pressAndDragWithVelocity` (a runner without it gets
-  `dragfromtoforduration`), with a gesture's own time limit that is not counted as a runner miss.
+  and anything drawn across it, away from the screen's system edges. For page-by-page reading,
+  use `{swipe: {direction: "up", distance: "scroll"}}` one step at a time and check the next read
+  for overlap. It moves the finger across 72% of the scroll area with a slow release using W3C
+  pointer actions. `drag` moves at its own speed (`ms`, default 400) and rests 150 ms before
+  lifting (`hold_ms` first to pick something up). `scroll_to` uses resting drags and counts a
+  target under a bar as not there yet. The regular swipe and drag can use WDA's
+  `pressAndDragWithVelocity`, with `dragfromtoforduration` as a fallback for older runners.
+  Gestures have their own time limit and do not count as runner misses.
 - **WDA's waits are off.** Each new session sets `animationCoolOffTimeout` 0 and `waitForIdleTimeout`
   0.5 s. WDA otherwise waited up to 2 s after every gesture for the app to hold still, and up to 10 s
   before events for it to be idle, which an app that never stops animating used in full (2.3 to 4.3 s

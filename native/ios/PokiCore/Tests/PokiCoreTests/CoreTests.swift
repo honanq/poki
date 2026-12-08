@@ -15,6 +15,22 @@ final class BasicsTests: XCTestCase {
         XCTAssertEqual(try JSON.parse(value.serialized()), value)
     }
 
+    func testJSONIntTruncatesTowardZeroAndRejectsOutOfRangeValues() {
+        XCTAssertEqual(JSON.number(42).int, 42)
+        XCTAssertEqual(JSON.string("-7").int, -7)
+        XCTAssertEqual(JSON.number(3.75).int, 3)
+        XCTAssertEqual(JSON.number(-3.75).int, -3)
+        XCTAssertEqual(JSON.number(Double(Int.min)).int, Int.min)
+
+        let invalid: [JSON] = [
+            .string("NaN"), .string("inf"), .string("-Infinity"), .string("1e30"),
+            .number(1e30), .number(-1e30), .number(-Double(Int.min)),
+        ]
+        for value in invalid {
+            XCTAssertNil(value.int, "\(value)")
+        }
+    }
+
     func testDeadlineDoesNotWaitForAnOperationThatIgnoresCancellation() async {
         let started = Date()
         do {

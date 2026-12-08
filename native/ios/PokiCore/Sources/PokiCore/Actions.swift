@@ -382,8 +382,13 @@ extension Computer {
         case .swipe:
             let direction = spec.string ?? spec["direction"]?.string ?? ""
             let screen = try await screenSize(until: until)
-            let path = try swipePath(try area(spec["in"] ?? action["in"], screen), direction, spec["distance"]?.string ?? "long")
-            try await gesture(path, seconds: 0.25, until: until)
+            let distance = spec["distance"]?.string ?? "long"
+            let path = try swipePath(try area(spec["in"] ?? action["in"], screen), direction, distance)
+            if distance == "scroll" {
+                try await scrollDrag(path, seconds: 0.4, rest: 0.25, until: until, allowFlickFallback: false)
+            } else {
+                try await gesture(path, seconds: 0.25, until: until)
+            }
             return ("swipe", "swipe \(direction) from [\(Int(path.0)), \(Int(path.1))] to [\(Int(path.2)), \(Int(path.3))]")
         case .scrollTo:
             return ("scroll_to", "scroll_to \(spec.serialized()): \(try await scrollTo(spec, until: until))")
