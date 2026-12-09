@@ -213,13 +213,8 @@ final class HistoryCapture: ObservableObject {
     /// Asks the run whether its tunnel still answers, and waits for what it says. nil when no run
     /// is going or it did not say in time (a read under way is finished first).
     func tunnel(replace: Bool, within seconds: TimeInterval) async -> Tunnel? {
-        guard let check = askTunnel(replace: replace) else { return nil }
-        let asked = Date()
-        while Date().timeIntervalSince(asked) < seconds {
-            if let said = answer(to: check) { return said }
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        return answer(to: check)
+        guard !Task.isCancelled, let check = askTunnel(replace: replace) else { return nil }
+        return await HistoryTunnelWait.answer(within: seconds) { self.answer(to: check) }
     }
 
     // MARK: The log

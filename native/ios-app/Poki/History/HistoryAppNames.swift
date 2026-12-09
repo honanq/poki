@@ -63,33 +63,44 @@ enum HistoryAppNames {
     /// The one bundle id is all that is sent, as for an icon the phone lacks (AppIconStore).
     /// Returns whether a name arrived.
     @discardableResult
-    static func load(_ id: String) async -> Bool {
+    static func load(_ id: String, fetch: ((URL) async throws -> (Data, URLResponse))? = nil) async -> Bool {
+        let fetch = fetch ?? { try await session.data(from: $0) }
         let low = id.lowercased()
         guard !isNamed(id), !low.hasPrefix("com.apple."), id.split(separator: ".").count >= 2 else { return false }
-        var missed = UserDefaults.standard.dictionary(forKey: missedKey) as? [String: Double] ?? [:]
+        let missed = UserDefaults.standard.dictionary(forKey: missedKey) as? [String: Double] ?? [:]
         if let at = missed[low], Date().timeIntervalSince1970 - at < 86_400 { return false }
         let country = (Locale.current.region?.identifier ?? "US").lowercased()
+        var allAnswered = true
         for store in country == "us" ? ["us"] : [country, "us"] {
             var lookup = URLComponents(string: "https://itunes.apple.com/lookup")!
             lookup.queryItems = [URLQueryItem(name: "bundleId", value: id), URLQueryItem(name: "country", value: store)]
             // Read the one field by pattern: the answer's descriptions carry raw control characters.
-            guard let url = lookup.url, let (data, _) = try? await session.data(from: url),
-                  let text = String(data: data, encoding: .utf8),
-                  let match = text.firstMatch(of: #/"trackName"\s*:\s*"((?:[^"\\]|\\.)+)"/#) else { continue }
+            guard let url = lookup.url, let (data, response) = try? await fetch(url),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let text = String(data: data, encoding: .utf8) else { allAnswered = false; continue }
+            guard let match = text.firstMatch(of: #/"trackName"\s*:\s*"((?:[^"\\]|\\.)+)"/#) else {
+                let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if result?["resultCount"] as? Int != 0 { allAnswered = false }
+                continue
+            }
             // "1Password: Password Manager" and "Notion - Notes, Docs" are the name and a slogan.
             var name = String(match.1).replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\/", with: "/")
             for cut in [": ", "：", " - ", " – ", " — ", " | "] {
                 if let range = name.range(of: cut) { name = String(name[..<range.lowerBound]) }
             }
             name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { continue }
+            guard !name.isEmpty else { allAnswered = false; continue }
             var kept = fetched
             kept[low] = name
             UserDefaults.standard.set(kept, forKey: key)
             return true
         }
-        missed[low] = Date().timeIntervalSince1970
-        UserDefaults.standard.set(missed, forKey: missedKey)
+        if allAnswered {
+            // Only a confirmed absence is kept for a day; offline, server and malformed replies retry.
+            var latest = UserDefaults.standard.dictionary(forKey: missedKey) as? [String: Double] ?? [:]
+            latest[low] = Date().timeIntervalSince1970
+            UserDefaults.standard.set(latest, forKey: missedKey)
+        }
         return false
     }
 

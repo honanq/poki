@@ -37,9 +37,13 @@ final class HistoryStore: @unchecked Sendable {
     private let file: URL
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    private init() {
+    private convenience init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        folder = base.appendingPathComponent("History", isDirectory: true)
+        self.init(folder: base.appendingPathComponent("History", isDirectory: true))
+    }
+
+    init(folder: URL) {
+        self.folder = folder
         file = folder.appendingPathComponent("history.sqlite")
     }
 
@@ -330,11 +334,12 @@ final class HistoryStore: @unchecked Sendable {
         }
     }
 
-    /// Entries kept and the file's size in bytes.
-    func size() async -> (entries: Int, bytes: Int64) {
+    /// Reads kept, file size, and whether clearing can remove reads, summaries or the observing record.
+    func size() async -> (entries: Int, bytes: Int64, hasContent: Bool) {
         await fetch {
             let count = self.rows("SELECT COUNT(*) FROM entries") { Int(sqlite3_column_int64($0, 0)) }.first ?? 0
-            return (count, self.bytesNow())
+            let hasContent = count > 0 || self.any("SELECT 1 FROM notes UNION ALL SELECT 1 FROM record LIMIT 1")
+            return (count, self.bytesNow(), hasContent)
         }
     }
 
