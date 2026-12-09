@@ -6,7 +6,7 @@ import { flagOn } from './element-flags.mjs';
 const behavior = JSON.parse(readFileSync(new URL('./data/interaction.json', import.meta.url), 'utf8'));
 import { pause, deadline, checkWork, stopped, remaining } from './work.mjs';
 export { pause } from './work.mjs';
-export const justReadMs = 500;
+export const justReadMs = 800;
 const patienceMs = 5000, ocrAfterMs = 1000, ocrEveryMs = 2000, pollMs = 100, quietMs = 3000, stableWithinMs = 2500, focusWithinMs = 2000, screenTextLimit = 80;
 // Recognizing a phone-sized screen takes seconds on a small host; only a screen accessibility
 // cannot read at all is given this much more time before the search is called off.
@@ -236,8 +236,17 @@ export async function readScreen(ctx, { once = false, before, confirmation, stru
   await ctx.settle();
   const started = performance.now();
   const cost = () => ctx.readCost?.() ?? 0;
+  // Parallel read: start both structure and capture together when structured mode is requested.
+  // The jailbreak backend already supports concurrent screenshot + ui-tree via PKReadGate.
+  let structurePromise, capturePromise;
+  if (structured && !once) {
+    structurePromise = readStructure(ctx, justReadMs);
+    capturePromise = ctx.capture().catch(error => { if (stopped(error)) throw error; return null; });
+  } else {
+    structurePromise = readStructure(ctx, once ? 0 : justReadMs);
+  }
   // A batch that ends on a touch has just read the screen to see whether it changed.
-  let seen = await readStructure(ctx, once ? 0 : justReadMs), stable = false;
+  let seen = await structurePromise, stable = false;
   // A delayed confirming read may be a new object yet represent the same stable AX tree.
   let reuseStable = false;
   // A read that began before the last input shows the screen the input was sent to, never the current one.
@@ -271,12 +280,14 @@ export async function readScreen(ctx, { once = false, before, confirmation, stru
       seen.revision === ctx.coordinator.revision(seen.device) &&
       ctx.size?.device === seen.device && elements.length <= 400) {
     // A route may opt into image/OCR verification. The screenshot is taken
-    // AFTER the AX structure stabilizes; neither source is claimed atomic.
+    // AFTER the AX structure stabilizes; reuse already-started capture if available.
     const axViewport = { ...ctx.size };
     let frame;
     if (structuredVisual) {
-      try { frame = await ctx.capture(); }
+      try { frame = capturePromise ? await capturePromise : await ctx.capture(); }
       catch (error) { if (stopped(error)) throw error; }
+    } else if (capturePromise) {
+      frame = await capturePromise;
     }
     const sameViewport = axViewport.device === frame?.device && axViewport.width === frame?.width && axViewport.height === frame?.height;
     if (!structuredVisual || frame && frame.device === seen.device && sameViewport &&

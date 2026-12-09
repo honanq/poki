@@ -394,7 +394,9 @@ export class Devices {
   checksStep() {
     if (!this.inBatch) return true;
     const { next, stopOnError } = this.batchStep ?? {};
-    return stopOnError !== false && !geometricTouches.has(next?.tool);
+    // Skip verification for consecutive geometric touches in batch (fast path)
+    if (stopOnError !== false && geometricTouches.has(next?.tool)) return false;
+    return stopOnError !== false;
   }
   observationBudget(target) {
     const cost = this.readCosts.get(target.id);
@@ -441,7 +443,8 @@ export class Devices {
   }
   // Lets the app react to the last input, so a read shows the new page rather than the old one.
   async settle() {
-    const remaining = this.lastInputAt + settleMs - performance.now();
+    const elapsed = performance.now() - this.lastInputAt;
+    const remaining = settleMs - elapsed;
     if (remaining > 0) await pause(remaining);
   }
   observation(frame = this.frame) {
