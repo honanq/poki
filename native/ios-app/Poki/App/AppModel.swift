@@ -519,7 +519,7 @@ final class AppModel {
         }
         if transport == nil, supportsAutoUnlock {
             host.onAutoUnlock { [weak self] timeout in
-                guard let self, await self.canAutoUnlock else { return .skipped }
+                guard let self, await self.canAutoUnlock else { return false }
                 return await self.unlockForLocalTask(timeout: timeout)
             }
         }
@@ -662,42 +662,8 @@ final class AppModel {
             (automationPath == .runner || inProcessSession == .open)
     }
 
-    private func unlockForLocalTask(timeout: Double) async -> AutoUnlockOutcome {
-        guard supportsAutoUnlock else { return .skipped }
-        guard !PhoneOperationCancellation.stopped else {
-            log.add("auto-unlock", "lock detected: task stopped before unlocking")
-            return .failed
-        }
-        guard sessionOn, ChatModel.delegatedBusy == nil, approvals.isEmpty,
-              !passcodeConfirmationPending, !InProcessWDA.automationDeclined else {
-            log.add("auto-unlock", "lock detected: the current task cannot unlock the iPhone")
-            return .skipped
-        }
-        if automationPath == .runner {
-            log.add("auto-unlock", "lock detected: allowed to try with a temporary session")
-            return await autoUnlock.unlock(using: automation, session: .temporary, timeout: timeout)
-        }
-        if inProcessSession == .open {
-            log.add("auto-unlock", "lock detected: allowed to try with the current session")
-            return await autoUnlock.unlock(using: automation, session: .current, timeout: timeout)
-        }
-        guard !inProcessWarming, inProcessSession == .idle || inProcessSession == .opening else {
-            log.add("auto-unlock", "lock detected: an automation session is changing")
-            return .skipped
-        }
-        guard AutomationAllowance.saved(in: storage)?.covers(boot: BootClock.current, at: Date()) == true else {
-            log.add("auto-unlock", "lock detected: iOS automation authorization must be obtained first")
-            return .skipped
-        }
-        log.add("auto-unlock", "lock detected: allowed to try before preparing the task session")
-        let epoch = inProcessEpoch
-        inProcessOpensInFlight += 1
-        inProcessOpens.enter()
-        defer {
-            if epoch == inProcessEpoch { inProcessOpensInFlight -= 1 }
-            inProcessOpens.leave()
-        }
-        return await autoUnlock.unlock(using: automation, session: .beforeTask, timeout: timeout)
+    private func unlockForLocalTask(timeout: Double) async -> Bool {
+        await autoUnlock.unlock(using: automation, opensSession: automationPath == .runner, timeout: timeout)
     }
 
     /// The in-process session as prepare last answered it in this process (ESP-152).
