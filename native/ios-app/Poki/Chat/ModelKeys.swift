@@ -111,8 +111,10 @@ enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
         ]
         // pi's google provider (Gemini API), both reading screenshots.
         case .gemini: [
-            ChatModelChoice(id: "gemini-3.8-flash", name: "Gemini 3.8 Flash"),
+            ChatModelChoice(id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen"),
+            ChatModelChoice(id: "gemini-4-carbon", name: "Gemini 4 Carbon"),
             ChatModelChoice(id: "gemini-4-argon", name: "Gemini 4 Argon"),
+            ChatModelChoice(id: "gemini-3.8-flash", name: "Gemini 3.8 Flash"),
         ]
         // One OpenRouter key, the main labs' models (PiSwift's openrouter catalog).
         case .openrouter: [

@@ -12,7 +12,7 @@ enum ModelCatalog {
         case .anthropic: ["claude-haiku-5-5", "claude-sonnet-5-5"]
         case .openai, .chatgpt: ["gpt-6.1-terra", "gpt-6.2-sol"]
         case .deepseek: ["deepseek-flash"]
-        case .gemini: ["gemini-3.8-flash"]
+        case .gemini: ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash"]
         case .openrouter: ["anthropic/claude-sonnet-5.5", "google/gemini-3.8-flash"]
         case .custom: Set(provider.models(in: storage).map(\.id))
         }
