@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if canImport(OSLog)
 import OSLog
 #endif
@@ -13,21 +18,54 @@ public struct ToolResult: Sendable {
     public var isError = false
     var splitView: PokiCore.SplitViewRead?
     var splitViewNeedsRead = false
+    var finishedExternalSession: String?
     /// What the read behind this answer saw: the app in front and its element tree, without the read's
     /// time or the changes since the read before, and a mark that is new each time when the picture
     /// moved with the same elements (a canvas, a web view). The same screen reads the same, so a loop
     /// that goes nowhere can be told from a task that moves. Nil when no tree was read.
     var screen: String?
-    var waitingForOwner = false
+    public var waitingForOwner = false
+    public var actionGeneration: UInt64 = 0
+    public var actionFinishedAt: Date? = nil
+    public var evidenceSourceAt: Date? = nil
+    public var evidenceID: String? = nil
+    public var screenshotIsStale = false
     var replayedSkills: [String] = []
     var offeredMemories: [MemoryNote] = []
     var readApp: String?
     var automationAuthorizationDeclined = false
+    public var manualUnlockRequired = false
     var screenEvidence: ScreenEvidence? = nil
     var numberedScreen: PokiCore.NumberedScreen? = nil
     var itemPictureSource: ItemPictureSource?
     var freshPNG: Data? = nil
+    var thumbnail: Data? = nil
     var observedApp: String? = nil
+}
+
+/// Fast, lock-free UTC ISO-8601 formatter matching `ISO8601DateFormatter().string(from:)` (`YYYY-MM-DDTHH:MM:SSZ`).
+private func iso8601UTC(_ date: Date = Date()) -> String {
+    var sec = time_t(date.timeIntervalSince1970.rounded(.towardZero))
+    var tmVal = tm()
+    gmtime_r(&sec, &tmVal)
+    let y = Int(tmVal.tm_year) + 1900
+    let mo = Int(tmVal.tm_mon) + 1
+    let d = Int(tmVal.tm_mday)
+    let h = Int(tmVal.tm_hour)
+    let mi = Int(tmVal.tm_min)
+    let s = Int(tmVal.tm_sec)
+    guard y >= 0, y <= 9999 else { return ISO8601DateFormatter().string(from: date) }
+    @inline(__always) func digit(_ n: Int) -> UInt8 { UInt8(0x30 + (n % 10)) }
+    let bytes: [UInt8] = [
+        digit(y / 1000), digit(y / 100), digit(y / 10), digit(y),
+        0x2D, digit(mo / 10), digit(mo),
+        0x2D, digit(d / 10), digit(d),
+        0x54, digit(h / 10), digit(h),
+        0x3A, digit(mi / 10), digit(mi),
+        0x3A, digit(s / 10), digit(s),
+        0x5A,
+    ]
+    return String(decoding: bytes, as: UTF8.self)
 }
 
 struct ScreenEvidence: OptionSet, Sendable {
@@ -47,6 +85,14 @@ struct ActionFailure: Error, CustomStringConvertible {
 /// some actions and then reads the screen once; the answer is facts only, and the model decides what
 /// happened. Every step has a deadline, so a call always answers within `toolDeadline`.
 final class Computer: @unchecked Sendable {
+    static let stoppedResult = ToolResult(text: "Task stopped. No further input will be sent.", jpeg: nil, isError: true)
+    private static let manualUnlock = ToolResult(
+        text: "Automatic unlock could not be confirmed. Nothing was sent. Ask the owner to unlock the iPhone manually and start a new task.",
+        jpeg: nil, isError: true, manualUnlockRequired: true)
+
+    private static var unlockFailed: ToolResult {
+        PhoneOperationCancellation.stopped ? stoppedResult : manualUnlock
+    }
     let runner: Runner
     let host: CoreHost
     let config: CoreConfig
@@ -74,6 +120,10 @@ final class Computer: @unchecked Sendable {
     private(set) var currentBackTarget = BackTarget(in: [])
     /// When the latest tree was read (a `wait_until: settled` takes a fresh one as its first sample).
     var lastTreeAt: Double?
+    /// Observed duration of the most recent accessibility tree read, used to avoid starting doomed
+    /// settle probes in heavy apps (e.g. Xiaohongshu, WeChat) whose single tree read spans most of
+    /// the tap settle window.
+    private var lastTreeDuration: Double?
     /// A swipe or drag went out that no tree read has shown yet: `scroll_to` reads before it swipes
     /// again, so a target cannot pass between two reads (the gym's row 250, scrolled past unread).
     var swipeUnread = false
@@ -144,6 +194,7 @@ final class Computer: @unchecked Sendable {
     let failureLog = LockedBox<String?>(nil)
     /// When `lastPNG` was taken (it stands in, marked stale, when a read gives no picture at all).
     var lastPNGAt: Double?
+    var lastPNGWallAt: Date?
     private var activeLocalTask: String?
     /// How long the last look or do took inside the computer, for the MCP's own accounting.
     var lastCallTook: Double?
@@ -165,6 +216,18 @@ final class Computer: @unchecked Sendable {
         let swipes: Int
     }
     var scrollObservation: ScrollTargetObservation?
+    struct PathReadObservation {
+        let inputAt: Double
+        let elements: [Element]
+        let foreground: Foreground
+        let treeAt: Double
+        let png: Data?
+        let pictureStartedAt: Double?
+        let pictureAt: Double?
+        let hadInput: Bool
+    }
+    var pathObservation: PathReadObservation?
+    var lastTypeTree: (elements: [Element], foreground: Foreground, at: Double)?
     var actionGeneration: UInt64 = 0
     private var preparedCapture: PreparedCapture?
     /// Shapes touches and typing after a person's (see `Humanize`); off sends the legacy schedules.
@@ -243,7 +306,7 @@ final class Computer: @unchecked Sendable {
 
     /// Reads the screen and answers with the facts, whatever part of the read failed. `changes` lists
     /// only what changed since the read before (a `do`); `full` lists every element, as the tree has it.
-    func readAndReply(until: Double, full: Bool, changes: Bool = false, checkingTouch: Bool = false, did: [String] = [], error: String? = nil, extra: [String] = [], reading confirmedRead: Reading? = nil) async -> ToolResult {
+    func readAndReply(until: Double, full: Bool, changes: Bool = false, checkingTouch: Bool = false, did: [String] = [], error: String? = nil, extra: [String] = [], reading confirmedRead: Reading? = nil, wantPicture: Bool = true, fullPicture: Bool = false, preferLightTree: Bool = false, targetBundleID: String? = nil) async -> ToolResult {
         let inWorkspace = selectedPane != nil
         let readTimeout = inWorkspace ? max(config.readTimeout, 6) : config.readTimeout
         let budget = max(0.8, min(readTimeout, until - now() - 0.2))
@@ -251,8 +314,23 @@ final class Computer: @unchecked Sendable {
         if let confirmedRead {
             reading = confirmedRead
         } else {
-            reading = await runner.read(timeout: budget, extra: max(0, min(4, until - now() - budget - 3)), format: config.treeFormat,
-                                        callEnds: until, allowHostPicture: !inWorkspace, workspace: inWorkspace)
+            let readBegin = now()
+            reading = await runner.read(timeout: budget, extra: max(0, min(4, until - now() - budget - 3)), wantPicture: wantPicture || inWorkspace, format: config.treeFormat,
+                                        callEnds: until, allowHostPicture: !inWorkspace && wantPicture, workspace: inWorkspace,
+                                        preferLightTree: preferLightTree, targetBundleID: targetBundleID ?? lastForeground?.bundleID)
+            if !reading.elements.isEmpty, let treeAt = reading.treeAt {
+                lastTreeDuration = max(0, treeAt - readBegin)
+            }
+            // If the tree read failed while the caller left the picture out, fall back to taking a
+            // screenshot so the model is never left completely blind.
+            if !wantPicture, !inWorkspace, reading.elements.isEmpty, reading.png == nil, until - now() > 0.6 {
+                if let fallback = try? await runner.captureScreen(timeout: min(2, until - now() - 0.3)) {
+                    reading.png = fallback.data
+                    reading.screenshotCompanion = fallback.companion
+                    reading.firstPictureStartedAt = fallback.startedAt
+                    reading.firstPictureAt = fallback.finishedAt
+                }
+            }
         }
         if let pane = selectedPane {
             let besidePoki = config.isPoki(Foreground(bundleID: pane.other, name: nil))
@@ -294,28 +372,47 @@ final class Computer: @unchecked Sendable {
             // The picture of the read before, marked with its age, is better than none (gym: three
             // calls blind for 32 s while the runner restarted under load).
             var stale: Data?, staleNote: [String] = []
+            var staleSourceAt: Date?
             if let old = lastPNG, let at = lastPNGAt, now() - at < 120, let jpeg = try? host.jpeg(fromPNG: old, width: Self.pictureWidth(size), quality: 0.6) {
                 stale = jpeg
+                staleSourceAt = lastPNGWallAt ?? Date().addingTimeInterval(at - now())
                 staleNote = ["the screenshot is the one of the read before, \(Int((now() - at).rounded())) s old (no newer one came)"]
             }
             var lines: [String] = ["read: failed (\(notes.joined(separator: "; ")))", "runner: \(state.describe)"]
             lines += did.map { "did: \($0)" }
             if let error { lines.append("error: \(error)") }
             lines += extra + kept + staleNote
-            return ToolResult(text: lines.joined(separator: "\n"), jpeg: stale, isError: true, screenEvidence: [], observedApp: reading.foreground?.describe)
+            return ToolResult(text: lines.joined(separator: "\n"), jpeg: stale, isError: true,
+                              actionGeneration: actionGeneration, evidenceSourceAt: staleSourceAt,
+                              screenshotIsStale: stale != nil, screenEvidence: [], observedApp: reading.foreground?.describe)
         }
         let treeRead = !reading.elements.isEmpty || reading.notes.isEmpty
         if !treeRead { currentBackTarget = BackTarget(in: []) }
         let sameApp = reading.foreground?.bundleID == nil || reading.foreground?.bundleID == lastForeground?.bundleID
         lastForeground = reading.foreground ?? lastForeground
         if config.isPoki(reading.foreground) { return pokiInFront(reading, did: did, error: error, extra: extra) }
-        if reading.png != nil { lastPNGAt = now() }
+        let readNowMono = now()
+        let readNowWall = Date()
+        let previousPNG = lastPNG
+        if reading.png != nil {
+            lastPNGAt = readNowMono
+            lastPNGWallAt = reading.firstPictureAt.map { readNowWall.addingTimeInterval($0 - readNowMono) } ?? readNowWall
+        }
         lastPNG = reading.png ?? lastPNG
 
         // Whether the screen changed since the read before (the one the model saw last).
         let visible = listable(reading.elements, screen, includeUnlabeledImages: selectedPane != nil)
         let tree = visible.map { "\($0.key)\($0.stateMark)@\($0.frame.described)" }.joined(separator: "\n")
-        let picture = reading.png.map { PictureSketch(png: $0) }
+        let picture: PictureSketch?
+        if let png = reading.png {
+            if let previousPNG, let previousSketch = lastPicture, png == previousPNG {
+                picture = previousSketch
+            } else {
+                picture = PictureSketch(png: png)
+            }
+        } else {
+            picture = nil
+        }
         let pictureMoved = picture.flatMap { now in lastPicture.map { now.differs(from: $0) } } ?? false
         var changedLine: String?
         var touchEffectUnconfirmed = false
@@ -343,8 +440,9 @@ final class Computer: @unchecked Sendable {
         if let picture { lastPicture = picture }
 
         // What to list: the elements without repeats, and in a full read the text inside collapsed ones.
+        let readLayout = Layout(all: reading.elements, screen: screen)
         var shown = treeRead ? lean(visible, full: full) : []
-        let collapsed = collapsedNodes(shown, in: reading.elements)
+        let collapsed = Set(shown.filter { readLayout.isCollapsed($0) }.map(\.node))
         // A web view with nothing of its page in the tree is read from the picture in every look.
         let emptyWeb = shown.contains { $0.type == "WebView" && collapsed.contains($0.node) }
         if full || emptyWeb, !collapsed.isEmpty, let png = reading.png, size != nil {
@@ -465,7 +563,7 @@ final class Computer: @unchecked Sendable {
             var text = e.text.isEmpty && e.type == "WebView" ? "web page (its parts are not in the tree yet: read again in a second)" : e.text
             if !full, text.count > Self.textLimit { text = "\(text.prefix(Self.textLimit - 10))… (+\(text.count - Self.textLimit + 10) characters)" }
             var tag = e.fromPicture ? " (read from the picture)" : collapsed.contains(e.node) ? " [collapsed]" : ""
-            if tag.isEmpty, let size, coversScreenAlone(e, in: reading.elements, screen: size) {
+            if tag.isEmpty, let size, readLayout.coversScreenAlone(e) {
                 tag = " (one element covering \(Int((e.frame.width * e.frame.height * 100 / (size.width * size.height)).rounded())) % of the screen with no parts in the tree: tap a point on the picture, not its number)"
             }
             return "\(mark)\(ref) \(e.type) \"\(text)\" \(e.frame.described)\(e.stateMark)\(tag)"
@@ -508,22 +606,53 @@ final class Computer: @unchecked Sendable {
         if !collapsed.isEmpty, !full { heading += "  ([collapsed] = one element whose parts are not in the tree; full=true adds the text read from the picture inside it, or tap a point on the screenshot)" }
 
         var jpeg: Data?
+        var fullPNG: Data?
+        var encodedThumb: Data?
+        var screenshotIsStale = false
+        var evidenceSourceAt: Date?
         let width = Self.pictureWidth(size)
-        if let png = reading.png {
-            do { jpeg = try host.jpeg(fromPNG: png, width: width, quality: 0.6) }
-            catch { notes.append("screenshot not encoded: \(error)") }
-        } else if let old = lastPNG, let at = lastPNGAt, now() - at < 120, let stale = try? host.jpeg(fromPNG: old, width: width, quality: 0.6) {
-            // No picture from the runner or the host (a restart under load): the picture of the read
-            // before, marked with its age, is better than none (gym: three calls blind for 32 s).
-            jpeg = stale
-            notes.append("the screenshot is the one of the read before, \(Int((now() - at).rounded())) s old (no newer one came); the elements, when read, are current")
+        if wantPicture {
+            if let png = reading.png {
+                evidenceSourceAt = reading.firstPictureAt.map { readNowWall.addingTimeInterval($0 - readNowMono) } ?? readNowWall
+                if fullPicture {
+                    fullPNG = png
+                    encodedThumb = try? host.jpeg(fromPNG: png, width: 96, quality: 0.5)
+                } else {
+                    do {
+                        let pair = try host.jpegPair(fromPNG: png, width: width, quality: 0.6, thumbnailWidth: 96, thumbnailQuality: 0.5)
+                        jpeg = pair.jpeg
+                        encodedThumb = pair.thumbnail
+                    } catch {
+                        notes.append("screenshot not encoded: \(error)")
+                    }
+                }
+            } else if let old = lastPNG, let at = lastPNGAt, now() - at < 120, let stale = try? host.jpeg(fromPNG: old, width: width, quality: 0.6) {
+                // No picture from the runner or the host (a restart under load): the picture of the read
+                // before, marked with its age, is better than none (gym: three calls blind for 32 s).
+                jpeg = stale
+                screenshotIsStale = true
+                evidenceSourceAt = lastPNGWallAt ?? readNowWall.addingTimeInterval(at - readNowMono)
+                notes.append("the screenshot is the one of the read before, \(Int((now() - at).rounded())) s old (no newer one came); the elements, when read, are current")
+            } else if let treeAt = reading.treeAt {
+                evidenceSourceAt = readNowWall.addingTimeInterval(treeAt - readNowMono)
+            }
+        } else if let treeAt = reading.treeAt {
+            evidenceSourceAt = readNowWall.addingTimeInterval(treeAt - readNowMono)
         }
         let app = reading.foreground?.describe ?? "unknown"
-        var header = ["app: \(app)   read: \(ISO8601DateFormatter().string(from: Date())) (\(reading.ms) ms)" + (notes.isEmpty ? "" : "   note: \(notes.joined(separator: "; "))")]
+        let screenInfo = size.map { "   screen: \(Int($0.width.rounded()))x\(Int($0.height.rounded())) pt" } ?? ""
+        var header = ["app: \(app)   read: \(iso8601UTC(readNowWall)) (\(reading.ms) ms)\(screenInfo)" + (notes.isEmpty ? "" : "   note: \(notes.joined(separator: "; "))")]
         if let side = reading.foreground?.pokiPane, side == "left" || side == "right" {
             header.append("Duo Split View: Poki is on the \(side). The picture, elements and input are for the \(side == "left" ? "right" : "left") pane.")
         }
-        if jpeg != nil { header.append(size != nil ? "screenshot: \(width) px wide, 1 px = 1 screen point (the same points as the frames and taps)" : "screenshot: \(width) px wide; screen size unknown") }
+        if jpeg != nil || fullPNG != nil {
+            if let size {
+                let w = Int(size.width.rounded()), h = Int(size.height.rounded())
+                header.append("screenshot: \(width) px wide, 1 px = 1 screen point (logical points x 0..\(w), y 0..\(h); the same points as the frames and taps, never 0..1000 normalized)")
+            } else {
+                header.append("screenshot: \(width) px wide; screen size unknown")
+            }
+        }
         header += did.map { "did: \($0)" }
         if let error { header.append("error: \(error)") }
         if let line = handoffLine(clear: true) { header.append(line) }
@@ -537,10 +666,13 @@ final class Computer: @unchecked Sendable {
             body.append("the field typed into is now element \(n) (\(typed.ref) is gone: the app replaced the field)")
         }
         typedInto = nil
-        let footer = gone.isEmpty ? [] : ["gone since the last read: " + gone.prefix(20).map { "\($0.ref) \($0.element.type) \"\($0.element.text.prefix(40))\"" }.joined(separator: ", ")]
+        var footer = gone.isEmpty ? [] : ["gone since the last read: " + gone.prefix(20).map { "\($0.ref) \($0.element.type) \"\($0.element.text.prefix(40))\"" }.joined(separator: ", ")]
+        if !wantPicture {
+            footer.append("picture: left out (picture: false)")
+        }
         var evidence: ScreenEvidence = []
         if treeRead || pictureOnly { evidence.insert(.references) }
-        if reading.png != nil, jpeg != nil, size != nil { evidence.insert(.screenshot) }
+        if reading.png != nil, (jpeg != nil || fullPNG != nil), size != nil { evidence.insert(.screenshot) }
         let numberedScreen: PokiCore.NumberedScreen?
         if full, evidence.contains(.references), let bundleID = reading.foreground?.bundleID {
             let elements = Dictionary(uniqueKeysWithValues: shown.indices.prefix(1000).map { (assigned[$0]!, shown[$0]) })
@@ -551,16 +683,21 @@ final class Computer: @unchecked Sendable {
         var itemPictureSource: ItemPictureSource?
         let pokiPane = reading.foreground?.pokiPane
         if !inWorkspace, reading.screenshotCompanion == nil, pokiPane != "left", pokiPane != "right",
-           let png = reading.png, jpeg != nil, let size {
+           let png = reading.png, (jpeg != nil || fullPNG != nil), let size {
             let images = reading.elements.filter { $0.type == "Image" && !$0.fromPicture }.map(\.frame)
             itemPictureSource = ItemPictureSource(png: png, screen: size, images: images)
         }
+        let evidenceID: String? = (reading.png != nil && (jpeg != nil || fullPNG != nil) && !screenshotIsStale)
+            ? "obs-\(UUID().uuidString.prefix(8).lowercased())"
+            : nil
         // A screenshot helps the caller recover from a failed action without hiding the failure.
-        return ToolResult(text: (header + body + footer).joined(separator: "\n"), jpeg: jpeg, isError: error != nil,
+        return ToolResult(text: (header + body + footer).joined(separator: "\n"), jpeg: jpeg, png: fullPNG, isError: error != nil,
                           screen: treeRead ? "\(reading.foreground?.bundleID ?? "")\n\(tree)" + (pictureMoved ? "\npicture moved: \(UUID().uuidString)" : "") : nil,
-                          waitingForOwner: handoffWaiting, readApp: treeRead ? reading.foreground?.bundleID : nil,
+                          waitingForOwner: handoffWaiting, actionGeneration: actionGeneration,
+                          evidenceSourceAt: evidenceSourceAt, evidenceID: evidenceID,
+                          screenshotIsStale: screenshotIsStale, readApp: treeRead ? reading.foreground?.bundleID : nil,
                           screenEvidence: evidence, numberedScreen: numberedScreen, itemPictureSource: itemPictureSource,
-                          freshPNG: reading.png, observedApp: lastForeground?.describe)
+                          freshPNG: wantPicture ? reading.png : nil, thumbnail: encodedThumb, observedApp: lastForeground?.describe)
     }
 
     /// An answer with nothing done but the picture (served apart from WDA's queue), so a busy runner
@@ -571,14 +708,19 @@ final class Computer: @unchecked Sendable {
         guard timeout > 0.3, let png = try? await runner.screenshot(timeout: min(3, timeout)) else {
             // The runner gives none: the host's own path to the screen, when it has one.
             if selectedPane == nil, timeout > 0.3, let fallback = runner.screenshotFallback, let png = (try? await withDeadline(6, "the host's screenshot") { await fallback() }) ?? nil, let jpeg = try? host.jpeg(fromPNG: png, width: Self.pictureWidth(size), quality: 0.6) {
-                return ToolResult(text: text + "\nscreenshot: the screen now, taken apart from the runner (nothing was sent)", jpeg: jpeg, isError: false, freshPNG: png, observedApp: lastForeground?.describe)
+                return ToolResult(text: text + "\nscreenshot: the screen now, taken apart from the runner (nothing was sent)", jpeg: jpeg, isError: false, actionGeneration: actionGeneration, evidenceSourceAt: Date(), evidenceID: "obs-\(UUID().uuidString.prefix(8).lowercased())", freshPNG: png, observedApp: lastForeground?.describe)
             }
-            return ToolResult(text: text + "\nscreenshot: none (the runner did not give one either)", jpeg: nil, isError: isErrorWithoutPicture)
+            return ToolResult(text: text + "\nscreenshot: none (the runner did not give one either)", jpeg: nil, isError: isErrorWithoutPicture, actionGeneration: actionGeneration)
         }
         await updateReadSize(until: now() + 1)
-        if remember { lastPNG = png }
+        let capturedAt = Date()
+        if remember {
+            lastPNG = png
+            lastPNGAt = now()
+            lastPNGWallAt = capturedAt
+        }
         let jpeg = try? host.jpeg(fromPNG: png, width: Self.pictureWidth(size), quality: 0.6)
-        return ToolResult(text: text + (jpeg == nil ? "" : "\nscreenshot: the screen now (nothing was sent)"), jpeg: jpeg, isError: jpeg == nil && isErrorWithoutPicture, freshPNG: png, observedApp: lastForeground?.describe)
+        return ToolResult(text: text + (jpeg == nil ? "" : "\nscreenshot: the screen now (nothing was sent)"), jpeg: jpeg, isError: jpeg == nil && isErrorWithoutPicture, actionGeneration: actionGeneration, evidenceSourceAt: jpeg == nil ? nil : capturedAt, evidenceID: jpeg == nil ? nil : "obs-\(UUID().uuidString.prefix(8).lowercased())", freshPNG: png, observedApp: lastForeground?.describe)
     }
 
     /// The answer when Poki is in front, as when a task asked in Poki's chat begins (ESP-465: the first
@@ -593,7 +735,8 @@ final class Computer: @unchecked Sendable {
         lastPicture = nil
         lastPNG = nil
         lastPNGAt = nil
-        var lines = ["app: \(reading.foreground?.describe ?? "Poki")   read: \(ISO8601DateFormatter().string(from: Date())) (\(reading.ms) ms)"]
+        lastPNGWallAt = nil
+        var lines = ["app: \(reading.foreground?.describe ?? "Poki")   read: \(iso8601UTC()) (\(reading.ms) ms)"]
         lines += did.map { "did: \($0)" }
         if let error { lines.append("error: \(error)") }
         lines += extra
@@ -618,15 +761,17 @@ final class Computer: @unchecked Sendable {
 
     private var authorizationRead: (revision: UInt64, task: String?, evidence: ScreenEvidence)?
 
-    func look(full: Bool, pane: String? = nil, session: String? = nil, local: Bool = false, expectedApps: Set<String>? = nil, localTask: String? = nil) async -> ToolResult {
+    func look(full: Bool, pane: String? = nil, session: String? = nil, local: Bool = false, expectedApps: Set<String>? = nil, localTask: String? = nil, wantPicture: Bool = true, fullPicture: Bool = false) async -> ToolResult {
         let started = now()
         defer { lastCallTook = now() - started }
         resetScreenForNewTask(session: session, localTask: localTask)
-        return await lookNow(full: full, pane: pane, session: session, local: local, expectedApps: expectedApps, localTask: localTask)
+        return await lookNow(full: full, pane: pane, session: session, local: local, expectedApps: expectedApps, localTask: localTask, wantPicture: wantPicture, fullPicture: fullPicture)
     }
 
-    func lookNow(full: Bool, pane: String? = nil, session: String? = nil, local: Bool = false, expectedApps: Set<String>? = nil, localTask: String? = nil) async -> ToolResult {
+    func lookNow(full: Bool, pane: String? = nil, session: String? = nil, local: Bool = false, expectedApps: Set<String>? = nil, localTask: String? = nil, wantPicture: Bool = true, fullPicture: Bool = false) async -> ToolResult {
         if local { authorizationRead = nil }
+        let earlyUnlock = await unlockBeforeSession(forLocalTask: local && localTask != nil, session: session)
+        if earlyUnlock == .failed { return Self.unlockFailed }
         let until: Double
         let revision: UInt64?
         switch await waitForRunner(until: now() + config.toolDeadline, authorization: local ? .ready : .none) {
@@ -636,9 +781,13 @@ final class Computer: @unchecked Sendable {
         if let selectedPane, selectedPane.session != session, (hasLocalWorkspace || !beginsTask() || pane == nil) { return workspaceInUse() }
         async let locked = isLocked()
         var unlocked = false
-        if localTask != nil, await locked {
-            unlocked = await unlockForLocalTask(until: until)
-            if !unlocked { unlocked = await !isLocked() }
+        if localTask != nil, await locked, approvals.pending == nil, !handoffWaiting {
+            if earlyUnlock == .unlocked { return Self.unlockFailed }
+            switch await unlockForLocalTask(until: until) {
+            case .unlocked: unlocked = true
+            case .failed: return Self.unlockFailed
+            case .skipped: break
+            }
         }
         if let pane, !(await locked) || unlocked {
             if let failure = await selectPane(pane, session: session, until: until) { return failure }
@@ -651,7 +800,7 @@ final class Computer: @unchecked Sendable {
         }
         let begins = beginsTask() || recordingTask != localTask || (pane != nil && origin?.session != session)
         if begins { beginRecording(task: localTask); typedText = nil }
-        var result = restartNote(await readAndReply(until: until, full: full))
+        var result = restartNote(await readAndReply(until: until, full: full, wantPicture: wantPicture, fullPicture: fullPicture))
         if let selectedPane {
             if !result.isError, let size, let paneOffset {
                 result.splitView = .init(side: selectedPane.side, app: selectedPane.app, otherApp: selectedPane.other,
@@ -694,7 +843,7 @@ final class Computer: @unchecked Sendable {
         if begins, let app = lastForeground { origin = (app, session, now()) } else if origin?.session == session { origin?.lastCall = now() }
         if begins, let line = skillsLine() { result.text += "\n" + line }
         if await locked, !unlocked { return lockedScreen(result) }
-        if local, let revision, !Task.isCancelled, !result.isError, let evidence = result.screenEvidence,
+        if local, let revision, !PhoneOperationCancellation.stopped, !result.isError, let evidence = result.screenEvidence,
            host.currentRunner.automationRevision == revision {
             authorizationRead = (revision, localTask, evidence)
         }
@@ -859,7 +1008,7 @@ final class Computer: @unchecked Sendable {
         confirmedPaneRead = false
         clearTaskScreenshotCache()
         lastTree = nil; size = nil
-        refs = [:]; listed = []; lastAll = []; lastTreeAt = nil; lastForeground = nil; skillStepApp = nil
+        refs = [:]; listed = []; lastAll = []; lastTreeAt = nil; lastTreeDuration = nil; lastForeground = nil; skillStepApp = nil
         typedInto = nil; typedText = nil; swipeUnread = false
     }
 
@@ -927,13 +1076,30 @@ final class Computer: @unchecked Sendable {
 
     /// WDA's lock state, without a session; unknown counts as unlocked (a failed read must not block).
     func isLocked() async -> Bool {
-        (try? await runner.raw("GET", "/wda/locked", timeout: 1, countsAsMiss: false))?.bool ?? false
+        if let direct = try? await runner.runDirect(method: "GET", path: "/wda/locked", timeout: 1, countsAsMiss: false, work: { try await $0.fetchDirectLocked(timeout: 1) }) {
+            return direct
+        }
+        return (try? await runner.raw("GET", "/wda/locked", timeout: 1, countsAsMiss: false))?.bool ?? false
     }
 
-    private func unlockForLocalTask(until: Double) async -> Bool {
+    /// The in-process transport can see the Lock Screen before the normal session can read it.
+    /// Give the opted-in host that opportunity before asking it to start the normal session.
+    private func unlockBeforeSession(forLocalTask: Bool, session: String?) async -> AutoUnlockOutcome {
+        guard forLocalTask, runner.transport.reportsLockBeforeSession, !host.currentRunner.isRunning,
+              selectedPane == nil || selectedPane?.session == session,
+              approvals.pending == nil, !handoffWaiting, !PhoneOperationCancellation.stopped, await isLocked() else { return .skipped }
+        return await unlockForLocalTask(until: now() + config.toolDeadline)
+    }
+
+    private func unlockForLocalTask(until: Double) async -> AutoUnlockOutcome {
+        guard !PhoneOperationCancellation.stopped else { return .failed }
         let timeout = min(16, until - now() - config.readTimeout)
-        guard timeout > 0, approvals.pending == nil, !handoffWaiting, !Task.isCancelled else { return false }
-        let unlocked = await host.unlockForLocalTask(timeout: timeout)
+        guard timeout > 0, approvals.pending == nil, !handoffWaiting else { return .skipped }
+        let outcome = (try? await withDeadline(timeout, "automatic unlock") { [host] in
+            await host.unlockForLocalTask(timeout: timeout)
+        }) ?? .failed
+        if PhoneOperationCancellation.stopped { return .failed }
+        guard outcome != .skipped else { return .skipped }
         if selectedPane != nil {
             invalidateWorkspaceRead()
             selectedPane = nil
@@ -942,7 +1108,7 @@ final class Computer: @unchecked Sendable {
             clearPaneRead()
         }
         authorizationRead = nil
-        return unlocked
+        return outcome
     }
 
     static let authorizationWait: Double = 90
@@ -955,12 +1121,14 @@ final class Computer: @unchecked Sendable {
     }
 
     private func waitForRunner(until: Double, authorization: AuthorizationWait) async -> RunnerReadiness {
+        guard !PhoneOperationCancellation.stopped else { return .blocked(Self.stoppedResult) }
         var state = host.runnerState()
         let wasStarting = state.isStarting
         let startupDeadline = min(now() + config.runnerWait, until - config.readTimeout - 1)
         var authorizationDeadline: Double?
         var waitedForOwner = false
-        while state.isStarting, !Task.isCancelled {
+        var pollWait = 0.025
+        while state.isStarting, !PhoneOperationCancellation.stopped {
             if authorization != .none {
                 if state.isWaitingForAutomation, authorizationDeadline == nil {
                     authorizationDeadline = now() + Self.authorizationWait
@@ -968,12 +1136,11 @@ final class Computer: @unchecked Sendable {
                 if case .awaitingAutomationAuthorization = state { waitedForOwner = true }
             }
             guard now() < (authorizationDeadline ?? startupDeadline) else { break }
-            await sleep(seconds: 0.25)
+            await sleep(seconds: pollWait)
+            pollWait = min(0.20, pollWait * 1.6)
             state = host.currentRunner
         }
-        if Task.isCancelled {
-            return .blocked(ToolResult(text: "Task stopped. Nothing was sent.", jpeg: nil, isError: true))
-        }
+        guard !PhoneOperationCancellation.stopped else { return .blocked(Self.stoppedResult) }
         if wasStarting { runner.forgetRunner() }
         if let authorizationDeadline, now() >= authorizationDeadline {
             return .blocked(ToolResult(text: "Poki stopped waiting for automation to be ready. Nothing was sent.", jpeg: nil, isError: true))
@@ -1000,7 +1167,7 @@ final class Computer: @unchecked Sendable {
 
     func bindCompanionTarget() async -> Bool {
         guard case .ready = await waitForRunner(until: now() + config.toolDeadline, authorization: .ready),
-              !Task.isCancelled else { return false }
+              !PhoneOperationCancellation.stopped else { return false }
         return (try? await runner.call("POST", "/poki/companion-target", timeout: 4, countsAsMiss: false))?.bool == true
     }
 
@@ -1051,6 +1218,14 @@ final class Computer: @unchecked Sendable {
     }
 
     private func canActInPathAfterAuthorization(_ step: JSON, evidence: ScreenEvidence) -> Bool {
+        if let branches = step["choose"]?.array, !branches.isEmpty {
+            return branches.allSatisfy { branch in
+                if let substeps = branch["steps"]?.array {
+                    return substeps.allSatisfy { canActInPathAfterAuthorization($0, evidence: evidence) }
+                }
+                return canActInPathAfterAuthorization(branch, evidence: evidence)
+            }
+        }
         guard let kind = ActionKind(step), kind != .path else { return false }
         let target = step[kind.rawValue]
         switch kind {
@@ -1105,7 +1280,7 @@ final class Computer: @unchecked Sendable {
         return words.isEmpty ? nil : String(words.joined(separator: "; ").prefix(160))
     }
 
-    func act(actions: [JSON], full: Bool, finish: Bool = false, session: String? = nil, answerBy: Double? = nil, app: JSON? = nil, byOwnersVoice: Bool = false, local: Bool = false, localTask: String? = nil, intent: String? = nil, onActionSucceeded: PokiCore.ActionSucceeded?) async -> ToolResult {
+    func act(actions: [JSON], full: Bool, finish: Bool = false, session: String? = nil, answerBy: Double? = nil, app: JSON? = nil, byOwnersVoice: Bool = false, local: Bool = false, localTask: String? = nil, intent: String? = nil, wantPicture: Bool = true, fullPicture: Bool = false, onActionSucceeded: PokiCore.ActionSucceeded?) async -> ToolResult {
         // Calls run one at a time (the core's gate): an approval this call asks for carries them.
         currentIntent = intent
         currentSession = local ? nil : session
@@ -1151,14 +1326,14 @@ final class Computer: @unchecked Sendable {
         } else {
             actionSucceeded = onActionSucceeded
         }
-        var result = restartNote(await actNow(actions: actions, full: full, finish: finish, session: session, answerBy: answerBy, byOwnersVoice: byOwnersVoice, local: local, localTask: localTask, onActionSucceeded: actionSucceeded))
+        var result = restartNote(await actNow(actions: actions, full: full, finish: finish, session: session, answerBy: answerBy, byOwnersVoice: byOwnersVoice, local: local, localTask: localTask, wantPicture: wantPicture, fullPicture: fullPicture, onActionSucceeded: actionSucceeded))
         // An outside agent that gave no intent is reminded on every answer (the owner, Nov 21 2026).
         if !local, session != nil, intent == nil, !actions.isEmpty {
             result.text += "\nintent missing: give every do with actions an intent, one short sentence on what it is for. The owner reads it, and without it a sensitive step always goes to them."
         }
         if local, let read = authorizationRead, read.task == localTask, let evidence = result.screenEvidence,
            host.currentRunner.automationRevision == read.revision {
-            let keepErrorEvidence = result.isError && actions.contains { $0["run"] != nil || $0["path"] != nil }
+            let keepErrorEvidence = result.isError && !evidence.isEmpty
                 && lastForeground.map { !config.isPoki($0) } == true
             authorizationRead = (read.revision, localTask, result.isError && !keepErrorEvidence ? [] : evidence)
         }
@@ -1219,12 +1394,24 @@ final class Computer: @unchecked Sendable {
             fields["path"] = .array(try steps.map(resolvingLaunchNames))
             return .object(fields)
         }
+        if let branches = fields["choose"]?.array {
+            fields["choose"] = .array(try branches.map { branch in
+                guard case .object(var obj) = branch else { return branch }
+                if let substeps = obj["steps"]?.array {
+                    obj["steps"] = .array(try substeps.map(resolvingLaunchNames))
+                    return .object(obj)
+                }
+                return try resolvingLaunchNames(branch)
+            })
+            return .object(fields)
+        }
         return action
     }
 
-    func actNow(actions: [JSON], full: Bool, finish: Bool = false, session: String? = nil, answerBy: Double? = nil, byOwnersVoice: Bool = false, local: Bool = false, localTask: String? = nil, onActionSucceeded: PokiCore.ActionSucceeded?) async -> ToolResult {
+    func actNow(actions: [JSON], full: Bool, finish: Bool = false, session: String? = nil, answerBy: Double? = nil, byOwnersVoice: Bool = false, local: Bool = false, localTask: String? = nil, wantPicture: Bool = true, fullPicture: Bool = false, onActionSucceeded: PokiCore.ActionSucceeded?) async -> ToolResult {
         scrollFound = nil
         scrollObservation = nil
+        pathObservation = nil
         typedInto = nil
         // The approval event carries the source that raised it. Grant matching
         // remains the upstream workspace/action policy until unified Core #609.
@@ -1237,11 +1424,17 @@ final class Computer: @unchecked Sendable {
         // Actions that find their own targets on the screen they land on (a path or a skill by text)
         // need no read of the screen the owner left after authorizing automation.
         let needsCurrentScreen = actions.contains { !hasRequiredScreenEvidence($0, evidence: []) }
+        let harmless = actions.allSatisfy { $0["wait"] != nil || $0["wait_until"] != nil || $0["handoff"] != nil }
+        let onlyButtons = actions.allSatisfy { $0["button"] != nil || $0["wait"] != nil }
         let authorization: AuthorizationWait = local ? (needsCurrentScreen ? .freshScreen : .ready) : .none
+        let earlyUnlock = await unlockBeforeSession(forLocalTask: local && localTask != nil && !harmless && !onlyButtons, session: session)
+        if earlyUnlock == .failed { return Self.unlockFailed }
+        if earlyUnlock == .unlocked { started = now() }
         switch await waitForRunner(until: started + config.toolDeadline, authorization: authorization) {
         case .ready(let deadline, let readyRevision): (until, revision) = (deadline, readyRevision)
         case .blocked(let result): return result
         }
+        if earlyUnlock == .unlocked, needsCurrentScreen { return readRequiredAfterAuthorization() }
         if local, let revision {
             let read = authorizationRead
             let evidence = read?.revision == revision && read?.task == localTask ? read?.evidence ?? [] : []
@@ -1270,7 +1463,6 @@ final class Computer: @unchecked Sendable {
 
         // While a step is handed to the owner, nothing is sent (they may be typing a password):
         // the model sees the screen, waits, or takes the step back.
-        let harmless = actions.allSatisfy { $0["wait"] != nil || $0["wait_until"] != nil || $0["handoff"] != nil }
         if let action = actions.first, let drag = action["drag"], drag["to_pane"] != nil,
            let from = try? point(drag["from"]), let attempted = workspaceDrag(from: from),
            workspaceDrags.contains(where: { $0.matches(attempted) }) {
@@ -1282,17 +1474,20 @@ final class Computer: @unchecked Sendable {
             result.waitingForOwner = true
             return result
         }
-        let onlyButtons = actions.allSatisfy { $0["button"] != nil || $0["wait"] != nil }
         if !onlyButtons, await isLocked() {
             guard localTask != nil, !harmless else {
                 return ToolResult(text: "screen: locked. Nothing was sent. The owner has to unlock the phone; call look once they have.", jpeg: nil, isError: true, waitingForOwner: true)
             }
-            guard await unlockForLocalTask(until: until) else {
-                let result = await readAndReply(until: until, full: true, error: "Automatic unlock could not be confirmed. Nothing was sent. Call look before choosing the next action.")
-                return await isLocked() ? lockedScreen(result) : result
-            }
-            if needsCurrentScreen {
-                return await readAndReply(until: until, full: true, error: "The iPhone unlocked. No requested action was sent. Call look before acting on the new screen.")
+            if earlyUnlock == .unlocked { return Self.unlockFailed }
+            switch await unlockForLocalTask(until: until) {
+            case .unlocked:
+                if needsCurrentScreen {
+                    return await readAndReply(until: until, full: true, error: "The iPhone unlocked. No requested action was sent. Call look before acting on the new screen.")
+                }
+            case .failed:
+                return Self.unlockFailed
+            case .skipped:
+                return ToolResult(text: "screen: locked. Nothing was sent. The owner has to unlock the phone; call look once they have.", jpeg: nil, isError: true, waitingForOwner: true)
             }
         }
         if selectedPane != nil, !harmless, !confirmedPaneRead {
@@ -1326,9 +1521,6 @@ final class Computer: @unchecked Sendable {
         started = prepared
         let before = lastForeground
         var extra: [String] = []
-        // The screen before the actions, for the read after them: only a read that differs from it
-        // shows that the actions have landed.
-        let seenBefore: String? = size.flatMap { screen in lastTreeAt == nil ? nil : listable(lastAll, screen).map { "\($0.key)\($0.stateMark)@\($0.frame.described)" }.joined(separator: ";") }
 
         // Approval: from the first action that needs it, nothing is sent until the owner approves it
         // on the phone. The actions before it are plain and go first (seen on the phone: a last
@@ -1358,7 +1550,7 @@ final class Computer: @unchecked Sendable {
                 approvedNote = "approval: approved on the phone (\(reason))"
             } else {
                 if at > 0 {
-                    (did, error, lastKind, replayedSkills) = await run(Array(actions[..<at]), started: started, until: until, onActionSucceeded: onActionSucceeded)
+                    (did, error, lastKind, replayedSkills, _) = await run(Array(actions[..<at]), started: started, until: until, onActionSucceeded: onActionSucceeded)
                     if error != nil {
                         return await readAndReply(until: until, full: full, changes: true, did: did, error: error, extra: ["action \(at + 1) and the actions after it were not sent (they would have needed the owner's approval: \(reason))"])
                     }
@@ -1376,7 +1568,7 @@ final class Computer: @unchecked Sendable {
                 approvalWaited += waited
                 // The caller gave up while the owner was being waited for (the relay sent `cancel`): the
                 // model will send these actions again, so nothing is sent for this call, whatever the owner does.
-                if Task.isCancelled {
+                if PhoneOperationCancellation.stopped {
                     approvals.discardWorkspaceDecisions(session: workspaceSession)
                     return ToolResult(text: "cancelled: the caller stopped waiting before the owner answered; nothing was sent from action \(at + 1).", jpeg: nil, isError: true)
                 }
@@ -1407,13 +1599,24 @@ final class Computer: @unchecked Sendable {
             }
         }
 
-        let numberTap = local && !finish && sensitive == nil && config.quickRead() ? numberTapTarget(actions) : nil
+        let numberTap = local && !finish && sensitive == nil && config.quickRead() ? await numberTapTarget(actions) : nil
         let generation = nextActionGeneration()
         let beforePicture = lastPicture
         let actionsStarted = now()
         let approved = approvedNote == nil ? [:] : Dictionary(steps.map { ($0.at, $0.reason) }, uniquingKeysWith: { a, _ in a })
         let movedBefore = actions[..<(actions.count - toRun.count)].contains { ActionKind($0)?.changesScreen($0) == true }
-        let (moreDid, moreError, moreKind, moreReplayedSkills) = await run(toRun, started: started, until: until, numberedFrom: actions.count - toRun.count, moved: movedBefore, approved: approved, onActionSucceeded: onActionSucceeded)
+        let (moreDid, moreError, moreKind, moreReplayedSkills, beforeLastChange) = await run(toRun, started: started, until: until, numberedFrom: actions.count - toRun.count, moved: movedBefore, approved: approved, onActionSucceeded: onActionSucceeded)
+        // Baseline immediately before the final screen-changing action: nil when an earlier step
+        // changed the screen without a settled read before the final step, preventing stale pre-batch
+        // comparisons from ending the settle pause early.
+        let seenBeforeLastChange: String? = size.flatMap { screen in
+            beforeLastChange.map {
+                listable($0, screen).map { "\($0.key)\($0.stateMark)@\($0.frame.described)" }.joined(separator: ";")
+            }
+        }
+        let singleStep = toRun.count == 1 && !movedBefore
+        let stepBeforePicture = singleStep ? beforePicture : nil
+        let actionFinishedWall = Date()
         let actionsTook = now() - actionsStarted
         did += moreDid
         error = moreError
@@ -1426,21 +1629,27 @@ final class Computer: @unchecked Sendable {
                 if tapRead.reading?.png == nil {
                     lastPNG = nil
                     lastPNGAt = nil
+                    lastPNGWallAt = nil
                 }
                 extra.append("touch effect: unconfirmed (\(tapRead.reason)). Recheck the display with look before continuing. The tap was sent once.")
             }
         }
         let launched = toRun.compactMap { $0["launch"].flatMap { $0.string ?? $0["bundle"]?.string } }.last
         var screenObservation: FreshScreenObservation?
-        if error == nil, tapRead == nil, config.quickRead(), selectedPane == nil, !finish {
-            if moreKind == ActionKind.scrollTo.rawValue, let scroll = scrollObservation {
+        if tapRead == nil, config.quickRead(), selectedPane == nil, !finish {
+            if error == nil, moreKind == ActionKind.scrollTo.rawValue, let scroll = scrollObservation {
                 screenObservation = await readAfterScroll(scroll, generation: generation, beforePicture: beforePicture, until: until)
-            } else if moreKind == ActionKind.launch.rawValue, let launched {
+            } else if error == nil, moreKind == ActionKind.launch.rawValue, let launched {
                 screenObservation = await readAfterLaunch(bundleID: launched, beforeApp: before?.bundleID, beforePicture: beforePicture, generation: generation, started: readStarted, until: until)
+            } else if let pathObs = pathObservation {
+                screenObservation = await readAfterPath(pathObs, beforePicture: beforePicture, until: until, wantPicture: wantPicture)
+            } else if error == nil, moreKind == ActionKind.type.rawValue, let typed = lastTypeTree, let seen = seenBeforeLastChange {
+                screenObservation = await readAfterType(typed, before: seen, generation: generation, earliestAllowedAt: readStarted, beforePicture: stepBeforePicture, until: until, wantPicture: wantPicture)
             }
             if let screenObservation, screenObservation.omitStalePicture {
                 lastPNG = nil
                 lastPNGAt = nil
+                lastPNGWallAt = nil
                 extra.append("screenshot omitted: only a pre-action image arrived after the action; call look before tapping coordinates")
             }
         }
@@ -1449,16 +1658,19 @@ final class Computer: @unchecked Sendable {
             let elapsed = (tapRead == nil && screenObservation == nil) ? 0 : now() - readStarted
             let remainingPause = (Self.settle[lastKind] ?? 0.4) - elapsed
             let pause = min(remainingPause, max(0, until - now() - config.readTimeout - 0.3))
-            if pause >= 0.6, config.quickRead(), let seen = seenBefore {
-                // The long pauses (a launch, a swipe, a hardware button) cover the slowest screens: one
-                // that has changed and holds still across two reads is read now.
-                let outcome = await settledPause(pause, before: seen, generation: generation, earliestAllowedAt: readStarted, beforePicture: beforePicture, until: until)
+            if pause >= 0.15, config.quickRead(), let seen = seenBeforeLastChange {
+                // Any settle pause can finish as soon as the screen has changed from the state before
+                // the last screen-changing action and two consecutive reads agree, avoiding fixed
+                // 200-900 ms waits on responsive apps.
+                let requirePictureDiff = pause >= 0.6 && singleStep
+                let outcome = await settledPause(pause, before: seen, generation: generation, earliestAllowedAt: readStarted, beforePicture: stepBeforePicture, until: until, wantPicture: wantPicture, requirePictureDiff: requirePictureDiff)
                 did.append(outcome.settled ? "read after \(Int((outcome.waited * 1000).rounded())) ms: the screen had changed and held still" : "paused \(Int((outcome.waited * 1000).rounded())) ms before reading")
                 if let reused = outcome.observation {
                     screenObservation = reused
                     if reused.omitStalePicture {
                         lastPNG = nil
                         lastPNGAt = nil
+                        lastPNGWallAt = nil
                         extra.append("screenshot omitted: only a pre-action image arrived after the action; call look before tapping coordinates")
                     }
                 }
@@ -1480,13 +1692,14 @@ final class Computer: @unchecked Sendable {
         // What the model saw last, so a read made again in this call still compares with it.
         let seenTree = lastTree, seenPicture = lastPicture
         var result = await readAndReply(until: until, full: full, changes: true, checkingTouch: checkingTouch && tapRead == nil, did: did, error: error,
-                                        extra: (approvedNote.map { [$0] } ?? []) + extra, reading: tapRead?.reading ?? screenObservation?.reading)
+                                        extra: (approvedNote.map { [$0] } ?? []) + extra, reading: tapRead?.reading ?? screenObservation?.reading, wantPicture: wantPicture, fullPicture: fullPicture,
+                                        preferLightTree: launched != nil, targetBundleID: launched ?? lastForeground?.bundleID)
         // The read shows Poki in front where another app was being worked in: a tap at the top of
         // the screen landed on Poki's Live Activity in the Dynamic Island. The app comes back and
         // the read is made again, so the model never sees (or acts in) Poki's own screen.
         if tapRead == nil, screenObservation == nil, config.isPoki(lastForeground), !toRun.contains(where: { $0["launch"] != nil }), until - now() > config.readTimeout + 1,
            let back = await bringBack(from: before, why: "after the actions (a tap near the top of the screen lands on Poki's Live Activity in the Dynamic Island)", check: false) {
-            result = await readAndReply(until: until, full: full, changes: true, checkingTouch: checkingTouch, did: did, error: error, extra: (approvedNote.map { [$0] } ?? []) + extra + [back])
+            result = await readAndReply(until: until, full: full, changes: true, checkingTouch: checkingTouch, did: did, error: error, extra: (approvedNote.map { [$0] } ?? []) + extra + [back], wantPicture: wantPicture, fullPicture: fullPicture)
         }
         // After a launch the runner's tree can still be the old app's while the picture is the new
         // app's (gym: Photos launched from Safari answered Safari's whole tree under Photos' screen,
@@ -1510,7 +1723,7 @@ final class Computer: @unchecked Sendable {
             let why = notYetInFront ? "\(launched!) was not in front yet" : "the whole picture had changed while the elements had not (an app's tree can lag its screen)"
             lastTree = seenTree
             lastPicture = seenPicture
-            result = await readAndReply(until: until, full: full, changes: true, checkingTouch: checkingTouch, did: did, error: error, extra: (approvedNote.map { [$0] } ?? []) + extra + ["the screen was read again (\(rereads)): \(why)"])
+            result = await readAndReply(until: until, full: full, changes: true, checkingTouch: checkingTouch, did: did, error: error, extra: (approvedNote.map { [$0] } ?? []) + extra + ["the screen was read again (\(rereads)): \(why)"], wantPicture: wantPicture, fullPicture: fullPicture)
         }
         // The app this call opened answers no tree because its process has no accessibility server
         // (on the phone, WeChat for half an hour: "Error getting main window kAXErrorServerNotFound",
@@ -1578,7 +1791,10 @@ final class Computer: @unchecked Sendable {
         }
         // The read above is the work's last screen; the owner then sees their own app again.
         if finish, error == nil {
+            let finishedSession = origin?.session
+            if let finishedSession { await host.externalTaskReturning(session: finishedSession) }
             let line = await returnToOrigin() ?? "finish: the app this task began in is not known, so the phone stays here"
+            result.finishedExternalSession = finishedSession
             var lines = result.text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             lines.insert(line, at: min(1, lines.count))
             if trace.count >= 2, !skillRanWhole {
@@ -1587,6 +1803,12 @@ final class Computer: @unchecked Sendable {
             result.text = lines.joined(separator: "\n")
         }
         result.replayedSkills = replayedSkills + moreReplayedSkills
+        result.actionGeneration = generation
+        result.actionFinishedAt = actionFinishedWall
+        if screenObservation?.omitStalePicture == true {
+            result.screenshotIsStale = true
+            result.evidenceID = nil
+        }
         return result
     }
 
@@ -1757,7 +1979,7 @@ final class Computer: @unchecked Sendable {
     /// deadline. Stops at the first that fails.
     /// `moved`: an action sent before these may have changed the screen (`ActionKind.changesScreen`). `approved`: why the owner
     /// approved an action, by its number in the do.
-    func run(_ actions: [JSON], started: Double, until: Double, numberedFrom offset: Int = 0, moved: Bool = false, approved: [Int: String] = [:], onActionSucceeded: PokiCore.ActionSucceeded?) async -> (did: [String], error: String?, lastKind: String?, replayedSkills: [String]) {
+    func run(_ actions: [JSON], started: Double, until: Double, numberedFrom offset: Int = 0, moved: Bool = false, approved: [Int: String] = [:], onActionSucceeded: PokiCore.ActionSucceeded?) async -> (did: [String], error: String?, lastKind: String?, replayedSkills: [String], beforeLastChange: [Element]?) {
         var did: [String] = []
         var replayedSkills: [String] = []
         var error: String?
@@ -1766,13 +1988,21 @@ final class Computer: @unchecked Sendable {
         var moved = moved
         // The last action that may have changed the screen, and when it was through.
         var changed: (kind: String, at: Double)?
+        // Screen known right before the current step executes: trustworthy only from the prior
+        // settled read (before any step in this batch has moved the screen) or a fresh settled read
+        // returned by `pressNow`.
+        var knownScreen: [Element]? = (!moved && lastTreeAt != nil) ? lastAll : nil
+        // Screen known immediately before the action recorded in `changed`.
+        var beforeChanged: [Element]?
         defer { if let line = logError ?? error { failureLog.value = line } }
         for (i, action) in actions.enumerated() {
             let index = offset + i
-            defer { if let kind = ActionKind(action), kind.changesScreen(action) { moved = true; changed = (kind.rawValue, now()) } }
             let check = moved
-                ? await pressNow(action, after: changed, approved: approved[index], until: until - config.readTimeout - 0.5)
-                : (problem: nil, backTarget: nil)
+                ? await pressNow(action, after: changed, before: beforeChanged, approved: approved[index], until: until - config.readTimeout - 0.5)
+                : (problem: nil, backTarget: nil, fresh: nil)
+            if let fresh = check.fresh {
+                knownScreen = fresh
+            }
             if let held = check.problem {
                 did.append("\(action.serialized()) (not_sent)")
                 error = "action \(index + 1) was not sent: \(held)\(i + 1 < actions.count ? "; the actions after it were not sent" : "")"
@@ -1785,12 +2015,13 @@ final class Computer: @unchecked Sendable {
                 error = "stopped before action \(index + 1): the call's time ran out (\(Int(config.toolDeadline)) s for all the actions and the read); nothing more was sent"
                 break
             }
+            let screenBeforeAction = knownScreen
             let began = now()
             let givenUp = runner.actionsGivenUp.value
             let recorded = recordable(action)
             let afterInput: Runner.AfterInput? = onActionSucceeded.map { notify in
                 { @MainActor @Sendable step in
-                    guard !Task.isCancelled, now() <= min(actionsUntil, step?.deadline ?? actionsUntil) else { return }
+                    guard !PhoneOperationCancellation.stopped, now() <= min(actionsUntil, step?.deadline ?? actionsUntil) else { return }
                     notify(index, step?.index, step?.skill)
                 }
             }
@@ -1804,6 +2035,17 @@ final class Computer: @unchecked Sendable {
                 if let name = replayed?.value { replayedSkills.append(name) }
                 if let recorded { trace.append(recorded) }
                 lastKind = kind
+                if let actionKind = ActionKind(action) {
+                    if actionKind.changesScreen(action) {
+                        moved = true
+                        changed = (actionKind.rawValue, now())
+                        let compound = actionKind == .run || actionKind == .path || actionKind == .scrollTo
+                        beforeChanged = compound ? nil : screenBeforeAction
+                        knownScreen = nil
+                    } else if actionKind == .wait || actionKind == .waitUntil || actionKind == .handoff {
+                        knownScreen = nil
+                    }
+                }
                 did.append("\(text) (sent, \(Int(((now() - began) * 1000).rounded())) ms)")
             } catch is CancellationError {
                 did.append("\(action.serialized()) (unknown: cancelled)")
@@ -1836,24 +2078,35 @@ final class Computer: @unchecked Sendable {
                     }
                     if let done = recovered.done {
                         lastKind = "type"
+                        moved = true
+                        changed = ("type", now())
+                        beforeChanged = screenBeforeAction
+                        knownScreen = nil
                         did.append("\(done) (sent, \(Int(((now() - began) * 1000).rounded())) ms)")
                         continue
                     }
                     recoveryNote = recovered.note.isEmpty ? "" : "; \(recovered.note)"
                     recoveryLog = recovered.logNote.isEmpty ? "" : "; \(recovered.logNote)"
                 }
+                if delivery != .notSent, let actionKind = ActionKind(action), actionKind.changesScreen(action) {
+                    moved = true
+                    changed = (actionKind.rawValue, now())
+                    beforeChanged = nil
+                    knownScreen = nil
+                }
                 did.append("\(action.serialized()) (\(delivery.rawValue), \(Int(((now() - began) * 1000).rounded())) ms)")
                 // Nothing after a failed action is sent.
                 let refusedLaunch = action["launch"] != nil && delivery == .notSent
+                let isReplay = action["path"] != nil || action["run"] != nil
                 let outcome: String
                 switch delivery {
                 case .unknown: outcome = "may have been delivered"
-                case .sent: outcome = "stopped after sending input"
+                case .sent: outcome = isReplay ? "(input sent)" : "stopped after sending input"
                 case .notSent: outcome = refusedLaunch ? "was refused" : "was not sent"
                 }
                 let head = "action \(index + 1) \(outcome): \(why)"
                 var tail = i + 1 < actions.count ? "; the actions after it were not sent" : ""
-                if (refusedLaunch && index > 0) || delivery == .sent {
+                if (refusedLaunch && index > 0) || (delivery == .sent && !isReplay) {
                     tail += ". Do not repeat the actions marked sent"
                 }
                 error = head + recoveryNote + tail
@@ -1861,7 +2114,7 @@ final class Computer: @unchecked Sendable {
                 break
             }
         }
-        return (did, error, lastKind, replayedSkills)
+        return (did, error, lastKind, replayedSkills, beforeChanged)
     }
 
     /// Why an action that presses the screen is held back on the screen as it is now, after an action
@@ -1873,27 +2126,38 @@ final class Computer: @unchecked Sendable {
     /// two reads in a row that agree (as `wait_until: settled`), within `settleWindow`, so a page still
     /// sliding in is not read as the one it covers; a screen that never holds still is judged on the
     /// latest read.
-    func pressNow(_ action: JSON, after changed: (kind: String, at: Double)?, approved: String?, until: Double) async -> (problem: String?, backTarget: BackTarget?) {
+    func pressNow(_ action: JSON, after changed: (kind: String, at: Double)?, before: [Element]?, approved: String?, until: Double) async -> (problem: String?, backTarget: BackTarget?, fresh: [Element]?) {
         let rules = config.rules
-        guard let kind = ActionKind(action), kind.presses(action), rules.enabled || kind == .back else { return (nil, nil) }
+        guard let kind = ActionKind(action), kind.presses(action), rules.enabled || kind == .back else { return (nil, nil, nil) }
+        guard let screen = size else {
+            return ("the action before it may have changed the screen, and it could not be read again to check this one. Choose the remaining actions from the fresh screen below and send them in a new do", nil, nil)
+        }
+        let elements: (all: [Element], foreground: Foreground)?
         if let changed {
             let pause = min((Self.settle[changed.kind] ?? 0.4) - (now() - changed.at), until - now() - 0.3)
-            if pause > 0.01 { await sleep(seconds: pause) }
+            if pause > 0.01, config.quickRead(), let before, !before.isEmpty {
+                elements = await pressSettledRead(pause: pause, before: before, screen: screen, until: min(until, now() + Self.settleWindow))
+            } else {
+                if pause > 0.01 { await sleep(seconds: pause) }
+                elements = await settledRead(until: min(until, now() + Self.settleWindow))
+            }
+        } else {
+            elements = await settledRead(until: min(until, now() + Self.settleWindow))
         }
-        guard let screen = size, let elements = await settledRead(until: min(until, now() + Self.settleWindow)) else {
-            return ("the action before it may have changed the screen, and it could not be read again to check this one. Choose the remaining actions from the fresh screen below and send them in a new do", nil)
+        guard let elements else {
+            return ("the action before it may have changed the screen, and it could not be read again to check this one. Choose the remaining actions from the fresh screen below and send them in a new do", nil, nil)
         }
         skillStepApp = elements.foreground.bundleID
         let backTarget = kind == .back ? BackTarget(in: elements.all) : nil
         let scan = SensitiveScan(front: elements.foreground, secureOnScreen: false, elements: listable(elements.all, screen), allElements: elements.all)
         for press in presses(kind, action, scan, unread: false, backTarget: backTarget) {
             guard let reason = rules.reason(touching: press.element, typing: false, app: press.judged == .stroke ? nil : scan.front, secureOnScreen: false, in: scan.allElements ?? lastAll), reason != approved else { continue }
-            return ("the action before it may have changed the screen, and where it touches now it needs the owner's approval (\(reason)). Choose the remaining actions from the fresh screen below and send them in a new do", nil)
+            return ("the action before it may have changed the screen, and where it touches now it needs the owner's approval (\(reason)). Choose the remaining actions from the fresh screen below and send them in a new do", nil, elements.all)
         }
         if let moved = movedUnder(kind, action, fresh: elements.all), await !stillMeant(action, moved: moved, fresh: listable(elements.all, screen), front: elements.foreground, until: until) {
-            return ("the action before it changed the screen where it touches: it was aimed at \(moved.meant), and \(moved.now) is there now. Choose the remaining actions from the fresh screen below and send them in a new do", nil)
+            return ("the action before it changed the screen where it touches: it was aimed at \(moved.meant), and \(moved.now) is there now. Choose the remaining actions from the fresh screen below and send them in a new do", nil, elements.all)
         }
-        return (nil, backTarget)
+        return (nil, backTarget, elements.all)
     }
 
     /// A tap by number or point aimed at what the latest read had there, and what lies there on the
@@ -1934,50 +2198,195 @@ final class Computer: @unchecked Sendable {
         return p >= policy.minConfidence
     }
 
+    static let keypadControlTypes: Set<String> = ["Button", "Key"]
+    static let displayControlTypes: Set<String> = ["StaticText", "Other", "TextField"]
+
+    static func isNumericKeypad(_ all: [Element]) -> Bool {
+        guard !all.contains(where: \.isSecure) else { return false }
+        var digits = Set<UInt8>()
+        var letterKeys = Set<UInt8>()
+        for element in all where !element.fromPicture && keypadControlTypes.contains(element.type) {
+            guard let label = element.label?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  label.utf8.count == 1, let ascii = label.utf8.first else { continue }
+            if (48...57).contains(ascii) {
+                digits.insert(ascii)
+            } else if element.type == "Key" && ((65...90).contains(ascii) || (97...122).contains(ascii)) {
+                letterKeys.insert(ascii)
+            }
+        }
+        return digits.count >= 6 && letterKeys.count < 3
+    }
+
+    static func unlabeledNumericDisplay(in all: [Element], screen: ScreenSize) -> Rect? {
+        guard isNumericKeypad(all) else { return nil }
+        let digitKeys = all.filter { element in
+            guard !element.fromPicture, keypadControlTypes.contains(element.type),
+                  let label = element.label?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  label.utf8.count == 1, let ascii = label.utf8.first else { return false }
+            return (48...57).contains(ascii)
+        }
+        guard let keypadTopY = digitKeys.map(\.frame.y).min() else { return nil }
+        let controls = all.filter { !($0.fromPicture) && keypadControlTypes.contains($0.type) }
+        let candidates = all.filter { element in
+            guard !element.fromPicture,
+                  element.type == "Other" || element.type == "StaticText",
+                  element.text.isEmpty else { return false }
+            let f = element.frame
+            guard f.x >= 0, f.y >= 64, f.maxX <= screen.width, f.maxY <= screen.height,
+                  f.maxY <= keypadTopY + 12,
+                  f.width >= screen.width * 0.4,
+                  f.height >= 36, f.height <= screen.height * 0.35,
+                  f.width > f.height else { return false }
+            guard !controls.contains(where: { $0.contains(element) || $0.frame.intersects(f) }) else { return false }
+            guard !all.contains(where: { element.contains($0) && !$0.text.isEmpty }) else { return false }
+            return true
+        }
+        guard let best = candidates.max(by: { a, b in
+            if abs(a.frame.maxY - b.frame.maxY) > 12 { return a.frame.maxY < b.frame.maxY }
+            if a.depth != b.depth { return a.depth < b.depth }
+            return a.frame.area > b.frame.area
+        }) else { return nil }
+        let siblingsSameBand = candidates.filter { other in
+            other.node != best.node
+                && !other.contains(best) && !best.contains(other)
+                && abs(other.frame.centre.y - best.frame.centre.y) <= 20
+        }
+        guard siblingsSameBand.isEmpty else { return nil }
+        return best.frame
+    }
+
+    private enum NumericDisplayKind: Equatable {
+        case labeled(index: Int, frame: Rect, beforeValue: String)
+        case unlabeled(frame: Rect)
+
+        var frame: Rect {
+            switch self {
+            case .labeled(_, let frame, _), .unlabeled(let frame): frame
+            }
+        }
+    }
+
+    private enum DisplayObservation: Equatable {
+        case labeled(String)
+        case unlabeledStable
+        case layoutChanged
+    }
+
+    private static let clearKeyLabels: Set<String> = ["AC", "C", "Clear", "All Clear", "Delete", "Backspace", "⌫"]
+
+    private static func matchesStableKeypadLayout(_ observed: [Element], baseline: [Element]) -> Bool {
+        guard observed.count == baseline.count else { return false }
+        var clearToggles = 0
+        for (a, b) in zip(observed, baseline) {
+            if a == b { continue }
+            guard clearToggles == 0,
+                  keypadControlTypes.contains(a.type), a.type == b.type,
+                  a.frame == b.frame,
+                  let la = a.label, let lb = b.label,
+                  clearKeyLabels.contains(la), clearKeyLabels.contains(lb) else {
+                return false
+            }
+            var normalized = a
+            normalized.label = b.label
+            normalized.value = b.value
+            normalized.identifier = b.identifier
+            guard normalized == b else { return false }
+            clearToggles += 1
+        }
+        return true
+    }
+
     private struct NumberTapTarget {
         let app: String
         let screen: ScreenSize
         let elements: [Element]
-        let display: Int
+        let kind: NumericDisplayKind
         let expected: String
         let before: PictureSketch
 
-        var beforeValue: String { elements[display].text }
-        var frame: Rect { elements[display].frame }
+        var beforeValue: String? {
+            if case .labeled(_, _, let value) = kind { return value }
+            return nil
+        }
+        var frame: Rect { kind.frame }
         var pictureRegion: Rect {
             Rect(x: frame.x / screen.width, y: frame.y / screen.height,
                  width: frame.width / screen.width, height: frame.height / screen.height)
         }
 
-        func displayValue(in observed: [Element]) -> String? {
+        func observeDisplay(in observed: [Element]) -> DisplayObservation {
             var visible = listable(observed, screen)
-            guard visible.count == elements.count else { return nil }
-            let value = visible[display].text
-            visible[display].label = elements[display].label
-            visible[display].value = elements[display].value
-            return visible == elements ? value : nil
+            switch kind {
+            case .labeled(let display, _, _):
+                guard visible.count == elements.count else { return .layoutChanged }
+                let value = visible[display].text
+                visible[display].label = elements[display].label
+                visible[display].value = elements[display].value
+                return Computer.matchesStableKeypadLayout(visible, baseline: elements) ? .labeled(value) : .layoutChanged
+            case .unlabeled(let frame):
+                if Computer.matchesStableKeypadLayout(visible, baseline: elements),
+                   observed.contains(where: { ($0.type == "Other" || $0.type == "StaticText") && $0.frame.described == frame.described && $0.text.isEmpty }) {
+                    return .unlabeledStable
+                }
+                if visible.count == elements.count + 1,
+                   let addedIndex = visible.firstIndex(where: { Computer.displayControlTypes.contains($0.type) && $0.frame.described == frame.described }) {
+                    let value = visible[addedIndex].text
+                    visible.remove(at: addedIndex)
+                    return Computer.matchesStableKeypadLayout(visible, baseline: elements) ? .labeled(value) : .layoutChanged
+                }
+                return .layoutChanged
+            }
+        }
+
+        func confirmsDisplay(in observed: [Element]) -> Bool {
+            switch observeDisplay(in: observed) {
+            case .labeled(let value): return value == expected
+            case .unlabeledStable: return true
+            case .layoutChanged: return false
+            }
         }
     }
 
-    private func numberTapTarget(_ actions: [JSON]) -> NumberTapTarget? {
+    static func numericDisplayOCRText(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let allowed = CharacterSet(charactersIn: "0123456789Oo.,-− ")
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return trimmed }
+        return trimmed.replacingOccurrences(of: "O", with: "0").replacingOccurrences(of: "o", with: "0")
+    }
+
+    private func numberTapTarget(_ actions: [JSON]) async -> NumberTapTarget? {
         guard actions.count == 1, let tap = actions[0]["tap"], let ref = tap.int ?? tap["ref"]?.int,
-              let key = refs[ref], !key.fromPicture, key.type == "Button", let digit = key.label,
+              let key = refs[ref], !key.fromPicture, Self.keypadControlTypes.contains(key.type), let digit = key.label,
               digit.utf8.count == 1, let ascii = digit.utf8.first, (49...57).contains(ascii),
               selectedPane == nil, let front = lastForeground, front.pokiPane == nil, let app = front.bundleID,
               app != "com.apple.springboard", let screen = size, let picture = lastPicture, picture.hash == nil,
               let readAt = lastTreeAt, let pictureAt = lastPNGAt, now() - min(readAt, pictureAt) < 5,
               abs(readAt - pictureAt) < Runner.pictureLagLimit, !lastAll.contains(where: \.isSecure) else { return nil }
         let elements = listable(lastAll, screen)
-        let buttons = lastAll.filter { $0.type == "Button" || $0.type == "Key" }
+        let buttons = lastAll.filter { Self.keypadControlTypes.contains($0.type) }
         let displays = elements.indices.filter { index in
             let element = elements[index]
-            return element.type == "StaticText" && element.text == "0"
+            return Self.displayControlTypes.contains(element.type) && element.text == "0"
                 && !buttons.contains { $0.contains(element) || $0.frame.intersects(element.frame) }
         }
-        guard displays.count == 1, let display = displays.first else { return nil }
-        let frame = elements[display].frame
-        guard frame.x >= 0, frame.y >= 0, frame.maxX <= screen.width, frame.maxY <= screen.height else { return nil }
-        return NumberTapTarget(app: app, screen: screen, elements: elements, display: display, expected: digit, before: picture)
+        if displays.count == 1, let display = displays.first {
+            let frame = elements[display].frame
+            guard frame.x >= 0, frame.y >= 0, frame.maxX <= screen.width, frame.maxY <= screen.height else { return nil }
+            return NumberTapTarget(app: app, screen: screen, elements: elements, kind: .labeled(index: display, frame: frame, beforeValue: "0"), expected: digit, before: picture)
+        }
+        guard displays.isEmpty, let frame = Self.unlabeledNumericDisplay(in: lastAll, screen: screen),
+              let png = lastPNG else { return nil }
+        let region = Rect(x: frame.x / screen.width, y: frame.y / screen.height,
+                          width: frame.width / screen.width, height: frame.height / screen.height)
+        guard let text = try? await withDeadline(0.5, "checking numeric display before tap", {
+            TextRecognizer.recognize(png: png, in: region)
+        }), text.count == 1, let current = text.first,
+              Self.numericDisplayOCRText(current.text) == "0",
+              region.contains(current.box.centre) else {
+            return nil
+        }
+        return NumberTapTarget(app: app, screen: screen, elements: elements, kind: .unlabeled(frame: frame), expected: digit, before: picture)
     }
 
     private struct TapRead {
@@ -2009,11 +2418,14 @@ final class Computer: @unchecked Sendable {
                 result.reason = "foreground changed or is unknown"
                 return result
             }
-            guard let value = target.displayValue(in: reading.elements) else {
+            let observation = target.observeDisplay(in: reading.elements)
+            guard observation != .layoutChanged else {
                 result.reason = "screen layout changed"
                 return result
             }
-            if value == target.expected, result.targetAt == nil { result.targetAt = reading.treeAt }
+            if case .labeled(let value) = observation, value == target.expected, result.targetAt == nil {
+                result.targetAt = reading.treeAt
+            }
             guard reading.notes.isEmpty, reading.screenshotCompanion == nil, let png = reading.png,
                   let pictureAt = reading.firstPictureAt, let treeAt = reading.treeAt,
                   treeAt - pictureAt <= Runner.pictureLagLimit else {
@@ -2025,8 +2437,21 @@ final class Computer: @unchecked Sendable {
             lastUnconfirmed = withoutPicture
             let picture = PictureSketch(png: png)
             let displayChanged = picture.differs(from: target.before, inside: target.frame, on: target.screen) == true
-            if value != target.beforeValue || displayChanged { sawChange = true }
-            if value == target.expected, displayChanged {
+            let matchesExpected: Bool
+            switch observation {
+            case .labeled(let value):
+                if value != target.beforeValue || displayChanged { sawChange = true }
+                matchesExpected = value == target.expected && displayChanged
+            case .unlabeledStable:
+                if displayChanged {
+                    sawChange = true
+                    if result.targetAt == nil { result.targetAt = reading.treeAt }
+                }
+                matchesExpected = displayChanged
+            case .layoutChanged:
+                matchesExpected = false
+            }
+            if matchesExpected {
                 if !triedFirstPicture, let change = picture.change(from: target.before), change.share < 0.08 {
                     triedFirstPicture = true
                     let confirmation = await confirmTapPicture(reading, target: target, until: deadline)
@@ -2140,7 +2565,7 @@ final class Computer: @unchecked Sendable {
                                                 countsAsMiss: false, appAfterSource: true) else { return nil }
         let treeAt = now()
         guard tree.foreground.bundleID == target.app, tree.foreground.pokiPane == nil,
-              target.displayValue(in: tree.elements) == target.expected else { return nil }
+              target.confirmsDisplay(in: tree.elements) else { return nil }
         return (tree.elements, tree.foreground, treeAt)
     }
 
@@ -2148,10 +2573,72 @@ final class Computer: @unchecked Sendable {
         let remaining = until - now()
         guard remaining > 0, !Task.isCancelled else { return false }
         let region = target.pictureRegion
-        guard let text = try? await withDeadline(min(0.25, remaining), "confirming the display in the screenshot", {
+        guard let text = try? await withDeadline(min(0.4, remaining), "confirming the display in the screenshot", {
             TextRecognizer.recognize(png: png, in: region)
         }), text.count == 1, let digit = text.first else { return false }
-        return digit.text == target.expected && region.contains(digit.box.centre)
+        return digit.text.trimmingCharacters(in: .whitespacesAndNewlines) == target.expected && region.contains(digit.box.centre)
+    }
+
+    private func readAfterPath(_ obs: PathReadObservation, beforePicture: PictureSketch?, until: Double, wantPicture: Bool = true) async -> FreshScreenObservation? {
+        guard obs.foreground.pokiPane == nil, !config.isPoki(obs.foreground), now() - obs.treeAt < 1.5 else {
+            return nil
+        }
+        var result = FreshScreenObservation(kind: "path", inputAt: obs.inputAt, targetAt: obs.treeAt, reusedTree: true)
+        if !wantPicture {
+            result.reading = Reading(elements: obs.elements, foreground: obs.foreground, png: nil,
+                                     screenshotCompanion: nil, firstPictureStartedAt: nil,
+                                     firstPictureAt: nil, treeAt: obs.treeAt, notes: [],
+                                     ms: Int(((now() - obs.inputAt) * 1000).rounded()))
+            result.confirmed = true
+            result.reason = "path tree reused (picture omitted)"
+            return result
+        }
+        if let png = obs.png {
+            result.firstPictureAt = obs.pictureAt
+            result.reading = Reading(elements: obs.elements, foreground: obs.foreground, png: png,
+                                     screenshotCompanion: nil, firstPictureStartedAt: obs.pictureStartedAt,
+                                     firstPictureAt: obs.pictureAt, treeAt: obs.treeAt, notes: [],
+                                     ms: Int(((now() - obs.inputAt) * 1000).rounded()))
+            result.confirmed = true
+            result.reason = "path tree and picture reused"
+            return result
+        }
+        let deadline = min(now() + Self.settleWindow, until - config.readTimeout - 0.3)
+        let budget = min(config.readTimeout, max(0.4, deadline - now()))
+        guard budget > 0.3 else { return nil }
+        guard let capture = try? await runner.captureScreen(timeout: budget), capture.companion == nil else {
+            return nil
+        }
+        result.firstPictureAt = capture.finishedAt
+        let screen = size ?? ScreenSize(width: 10_000, height: 10_000)
+        let treeSig = listable(obs.elements, screen).map { "\($0.key)\($0.stateMark)@\($0.frame.described)" }.joined(separator: "\n")
+        let requiresPictureChange = obs.hadInput && beforePicture != nil && beforePicture?.hash == nil && lastTree != nil && treeSig != lastTree
+        if requiresPictureChange, let before = beforePicture, !PictureSketch(png: capture.data).differs(from: before) {
+            if let retry = try? await runner.captureScreen(timeout: min(1.0, max(0.3, deadline - now()))),
+               retry.companion == nil, PictureSketch(png: retry.data).differs(from: before) {
+                result.reading = Reading(elements: obs.elements, foreground: obs.foreground, png: retry.data,
+                                         screenshotCompanion: nil, firstPictureStartedAt: retry.startedAt,
+                                         firstPictureAt: retry.finishedAt, treeAt: obs.treeAt, notes: [],
+                                         ms: Int(((now() - obs.inputAt) * 1000).rounded()))
+                result.confirmed = true
+                result.reason = "path tree reused after picture retry"
+                return result
+            }
+            result.reading = Reading(elements: obs.elements, foreground: obs.foreground, png: nil,
+                                     screenshotCompanion: nil, firstPictureStartedAt: nil,
+                                     firstPictureAt: nil, treeAt: obs.treeAt, notes: [],
+                                     ms: Int(((now() - obs.inputAt) * 1000).rounded()))
+            result.omitStalePicture = true
+            result.reason = "stale pre-action picture rejected"
+            return result
+        }
+        result.reading = Reading(elements: obs.elements, foreground: obs.foreground, png: capture.data,
+                                 screenshotCompanion: nil, firstPictureStartedAt: capture.startedAt,
+                                 firstPictureAt: capture.finishedAt, treeAt: obs.treeAt, notes: [],
+                                 ms: Int(((now() - obs.inputAt) * 1000).rounded()))
+        result.confirmed = true
+        result.reason = "path tree reused"
+        return result
     }
 
     private struct PreparedCapture: Sendable {
@@ -2289,6 +2776,7 @@ final class Computer: @unchecked Sendable {
             }
             let tree = try? await runner.tree(timeout: budget, format: config.treeFormat, countsAsMiss: false, appAfterSource: true)
             let treeAt = now()
+            if tree != nil { lastTreeDuration = max(0, treeAt - sampleAt) }
             var capture = await takePreparedCapture(generation: generation, expectedApp: expectedApp, earliestAllowedAt: earliestAllowedAt)
             result.samples += 1
 
@@ -2384,6 +2872,12 @@ final class Computer: @unchecked Sendable {
     }
 
     private func readAfterLaunch(bundleID: String, beforeApp: String?, beforePicture: PictureSketch?, generation: UInt64, started: Double, until: Double) async -> FreshScreenObservation {
+        // First read after launching/activating an app uses the lightweight tree cap (<= 300 children)
+        // so heavy-list apps like WeChat never block their main thread on an unbounded initial snapshot.
+        let currentLimits = runner.limits.value
+        if currentLimits.children > SnapshotLimits.light.children {
+            await runner.useLimits(SnapshotLimits(depth: currentLimits.depth, children: SnapshotLimits.light.children))
+        }
         let arriveDeadline = min(started + (Self.settle["launch"] ?? 0.9), until - config.readTimeout - 0.3)
         let settleDeadline = min(started + Self.settleWindow, until - config.readTimeout - 0.3)
         if size == nil, let fetched = try? await screenSize(until: settleDeadline) {
@@ -2406,6 +2900,7 @@ final class Computer: @unchecked Sendable {
             prepareCapture(generation: generation, expectedApp: bundleID, earliestAllowedAt: started, timeout: budget)
             let tree = try? await runner.tree(timeout: budget, format: config.treeFormat, countsAsMiss: false, appAfterSource: true)
             let treeAt = now()
+            if tree != nil { lastTreeDuration = max(0, treeAt - sampleAt) }
             var capture = await takePreparedCapture(generation: generation, expectedApp: bundleID, earliestAllowedAt: started)
             result.samples += 1
 
@@ -2528,25 +3023,78 @@ final class Computer: @unchecked Sendable {
         return result
     }
 
+    /// Reuses `lastTypeTree` captured right after typing when the screen already changed and a single
+    /// confirming read (in parallel with screenshot capture) agrees with it, skipping the fixed 250 ms wait.
+    private func readAfterType(
+        _ typed: (elements: [Element], foreground: Foreground, at: Double),
+        before: String,
+        generation: UInt64,
+        earliestAllowedAt: Double,
+        beforePicture: PictureSketch?,
+        until: Double,
+        wantPicture: Bool
+    ) async -> FreshScreenObservation? {
+        guard selectedPane == nil, let screen = size,
+              typed.foreground.pokiPane == nil, !config.isPoki(typed.foreground),
+              !typed.elements.contains(where: { $0.type == "Alert" && !$0.fromPicture }) else {
+            return nil
+        }
+        let firstSig = listable(typed.elements, screen).map { "\($0.key)\($0.stateMark)@\($0.frame.described)" }.joined(separator: ";")
+        guard !firstSig.isEmpty, firstSig != before else { return nil }
+        let budget = min(config.readTimeout, max(0.4, until - now() - 0.3))
+        guard budget > 0.3 else { return nil }
+        if wantPicture {
+            prepareCapture(generation: generation, expectedApp: typed.foreground.bundleID, earliestAllowedAt: earliestAllowedAt, timeout: budget)
+        }
+        let confirmBegin = now()
+        guard let confirm = try? await runner.tree(timeout: min(0.5, budget), format: config.treeFormat, countsAsMiss: false, appAfterSource: true),
+              layoutSettled(previous: typed.elements, current: confirm.elements, screen: screen) else {
+            cancelPreparedCapture()
+            return nil
+        }
+        let treeAt = now()
+        lastTreeDuration = max(0, treeAt - confirmBegin)
+        return await finalizeSettledPauseTree(confirm, treeAt: treeAt, waited: max(0, treeAt - earliestAllowedAt), samples: 2, targetAt: typed.at, generation: generation, earliestAllowedAt: earliestAllowedAt, beforePicture: beforePicture, until: until, wantPicture: wantPicture, requirePictureDiff: false)
+    }
+
     /// Up to `pause` seconds before the read after the actions, ended early once the screen differs
     /// from `before`, lists something, and two reads in a row agree (an app still drawing its first
     /// screen lists nothing). A read is given only the time left, and one slower than that left is not
     /// begun again: the pause is never longer than it was, and a read cut short by it is not taken
     /// for a runner gone. A read that fails ends the sampling, and the rest of the pause is slept.
-    private func settledPause(_ pause: Double, before: String, generation: UInt64, earliestAllowedAt: Double, beforePicture: PictureSketch?, until: Double) async -> (waited: Double, settled: Bool, observation: FreshScreenObservation?) {
+    private func settledPause(_ pause: Double, before: String, generation: UInt64, earliestAllowedAt: Double, beforePicture: PictureSketch?, until: Double, wantPicture: Bool = true, requirePictureDiff: Bool = true) async -> (waited: Double, settled: Bool, observation: FreshScreenObservation?) {
         let began = now()
         guard let screen = size else { await sleep(seconds: pause); return (pause, false, nil) }
-        await sleep(seconds: min(pause, 0.05))
         var lastElements: [Element]?
+        var lastChanged: (tree: (elements: [Element], foreground: Foreground), treeAt: Double)?
         var samples = 0
         var targetAt: Double?
+        var pollWait = 0.02
+        var maxSampleTook = 0.0
         while true {
             let left = pause - (now() - began)
-            guard (lastElements != nil ? left > 0.14 : left > 0.20) else { break }
-            guard let tree = try? await withDeadline(left, "a read while the screen settles", { [runner, format = config.treeFormat] in
-                try await runner.tree(timeout: left, format: format, countsAsMiss: false, appAfterSource: true)
+            let sampleTimeout: Double
+            if samples == 0 {
+                guard left > 0.05 else { break }
+                if let prev = lastTreeDuration, prev > pause * 0.6 {
+                    let cap = min(config.readTimeout, max(left, until - now() - 0.5))
+                    sampleTimeout = min(max(left, min(prev * 1.35, 0.85)), cap)
+                } else {
+                    sampleTimeout = left
+                }
+            } else {
+                let minNeeded = max(lastElements != nil ? 0.03 : 0.05, maxSampleTook * 0.95)
+                guard left >= minNeeded else { break }
+                sampleTimeout = left
+            }
+            let sampleBegan = now()
+            guard let tree = try? await withDeadline(sampleTimeout, "a read while the screen settles", { [runner, format = config.treeFormat] in
+                try await runner.tree(timeout: sampleTimeout, format: format, countsAsMiss: false, appAfterSource: true)
             }) else { break }
             let treeAt = now()
+            let sampleTook = max(0, treeAt - sampleBegan)
+            lastTreeDuration = sampleTook
+            maxSampleTook = max(maxSampleTook, sampleTook)
             samples += 1
             let signature = listable(tree.elements, screen).map { "\($0.key)\($0.stateMark)@\($0.frame.described)" }.joined(separator: ";")
             let wasUnset = lastElements == nil
@@ -2554,15 +3102,37 @@ final class Computer: @unchecked Sendable {
                 if targetAt == nil { targetAt = treeAt }
                 if let previous = lastElements, layoutSettled(previous: previous, current: tree.elements, screen: screen) {
                     let waited = treeAt - began
-                    let observation = await finalizeSettledPauseTree(tree, treeAt: treeAt, waited: waited, samples: samples, targetAt: targetAt, generation: generation, earliestAllowedAt: earliestAllowedAt, beforePicture: beforePicture, until: until)
+                    let observation = await finalizeSettledPauseTree(tree, treeAt: treeAt, waited: waited, samples: samples, targetAt: targetAt, generation: generation, earliestAllowedAt: earliestAllowedAt, beforePicture: beforePicture, until: until, wantPicture: wantPicture, requirePictureDiff: requirePictureDiff)
                     return (waited, true, observation)
                 }
                 lastElements = tree.elements
-                if wasUnset { continue }
+                lastChanged = (tree, treeAt)
+                if wasUnset {
+                    if wantPicture, selectedPane == nil, tree.foreground.pokiPane == nil, !config.isPoki(tree.foreground) {
+                        let captureBudget = min(config.readTimeout, max(0.4, until - now() - 0.3))
+                        prepareCapture(generation: generation, expectedApp: tree.foreground.bundleID, earliestAllowedAt: earliestAllowedAt, timeout: captureBudget)
+                    }
+                    let nextLeft = pause - (now() - began)
+                    if nextLeft < max(0.03, maxSampleTook * 0.95) { break }
+                    continue
+                }
             } else {
                 lastElements = nil
+                lastChanged = nil
             }
-            await sleep(seconds: 0.06)
+            let sleepFor = min(pollWait, max(0, pause - (now() - began) - 0.03))
+            if sleepFor > 0.002 { await sleep(seconds: sleepFor) }
+            pollWait = min(0.06, pollWait * 1.5)
+        }
+        // When a heavy-app accessibility read already consumed most of the settle window and
+        // confirmed the screen changed, reuse that tree and its prepared screenshot instead of
+        // cancelling both and forcing readAndReply to perform a redundant tree + screenshot read.
+        if let changed = lastChanged, maxSampleTook >= min(pause * 0.5, 0.20) {
+            let waited = now() - began
+            let observation = await finalizeSettledPauseTree(changed.tree, treeAt: changed.treeAt, waited: waited, samples: samples, targetAt: targetAt, generation: generation, earliestAllowedAt: earliestAllowedAt, beforePicture: beforePicture, until: until, wantPicture: wantPicture, requirePictureDiff: requirePictureDiff)
+            if let observation {
+                return (waited, true, observation)
+            }
         }
         cancelPreparedCapture()
         let rest = pause - (now() - began)
@@ -2570,11 +3140,20 @@ final class Computer: @unchecked Sendable {
         return (now() - began, false, nil)
     }
 
-    private func finalizeSettledPauseTree(_ tree: (elements: [Element], foreground: Foreground), treeAt: Double, waited: Double, samples: Int, targetAt: Double?, generation: UInt64, earliestAllowedAt: Double, beforePicture: PictureSketch?, until: Double) async -> FreshScreenObservation? {
+    private func finalizeSettledPauseTree(_ tree: (elements: [Element], foreground: Foreground), treeAt: Double, waited: Double, samples: Int, targetAt: Double?, generation: UInt64, earliestAllowedAt: Double, beforePicture: PictureSketch?, until: Double, wantPicture: Bool = true, requirePictureDiff: Bool = true) async -> FreshScreenObservation? {
         guard selectedPane == nil, tree.foreground.pokiPane == nil, !config.isPoki(tree.foreground),
               !tree.elements.contains(where: { $0.type == "Alert" && !$0.fromPicture }) else {
             cancelPreparedCapture()
             return nil
+        }
+        if !wantPicture {
+            cancelPreparedCapture()
+            var obs = FreshScreenObservation(kind: "settled_pause", inputAt: earliestAllowedAt, confirmed: true, firstPictureAt: nil, targetAt: targetAt, pauseMs: Int((waited * 1000).rounded()), samples: samples, reusedTree: true, reason: "settled pause tree reused (picture omitted)")
+            obs.reading = Reading(elements: tree.elements, foreground: tree.foreground, png: nil,
+                                  screenshotCompanion: nil, firstPictureStartedAt: nil,
+                                  firstPictureAt: nil, treeAt: treeAt, notes: [],
+                                  ms: Int(((now() - earliestAllowedAt) * 1000).rounded()))
+            return obs
         }
         let budget = min(config.readTimeout, max(0.4, until - now() - 0.3))
         var capture = await takePreparedCapture(generation: generation, expectedApp: tree.foreground.bundleID, earliestAllowedAt: earliestAllowedAt)
@@ -2586,7 +3165,7 @@ final class Computer: @unchecked Sendable {
         }
         capture = await freshCaptureIfStale(capture, treeAt: treeAt, earliestAllowedAt: earliestAllowedAt, deadline: until - 0.3)
         guard let capture else { return nil }
-        let requiresPictureChange = beforePicture != nil && beforePicture?.hash == nil
+        let requiresPictureChange = requirePictureDiff && beforePicture != nil && beforePicture?.hash == nil
         if requiresPictureChange, let before = beforePicture, !PictureSketch(png: capture.data).differs(from: before) {
             var stale = FreshScreenObservation(kind: "settled_pause", inputAt: earliestAllowedAt, firstPictureAt: capture.finishedAt, targetAt: targetAt, pauseMs: Int((waited * 1000).rounded()), samples: samples, reusedTree: true, omitStalePicture: true, reason: "stale pre-action picture rejected")
             stale.reading = Reading(elements: tree.elements, foreground: tree.foreground, png: nil,
@@ -2602,6 +3181,41 @@ final class Computer: @unchecked Sendable {
         return obs
     }
 
+    /// Change-aware settle read for `pressNow`: if the screen has already changed from `before` and
+    /// two consecutive reads agree, returns immediately without waiting out the full `pause`; if the
+    /// screen has not changed yet, still waits out `pause` so delayed sheets/alerts (e.g. a Delete
+    /// confirmation arriving 300 ms after tap) are caught before the next press is judged.
+    private func pressSettledRead(pause: Double, before: [Element], screen: ScreenSize, until: Double) async -> (all: [Element], foreground: Foreground)? {
+        func signature(_ elements: [Element]) -> String { elements.map { "\($0.key)\($0.stateMark)@\($0.frame.described)" }.joined(separator: ";") }
+        let beforeSig = signature(before)
+        let pauseEnd = now() + pause
+        var latest: (all: [Element], foreground: Foreground)?
+        var lastChangedSig: String?
+        var pollWait = 0.02
+        while now() < pauseEnd && until - now() > 0.3 {
+            let budget = min(config.readTimeout, max(0.1, min(pauseEnd, until) - now()))
+            guard let tree = try? await runner.tree(timeout: budget, format: config.treeFormat, countsAsMiss: false, appAfterSource: true) else { break }
+            let sig = signature(tree.elements)
+            latest = (tree.elements, tree.foreground)
+            if !sig.isEmpty, sig != beforeSig {
+                if sig == lastChangedSig {
+                    return latest
+                }
+                lastChangedSig = sig
+                continue
+            } else {
+                lastChangedSig = nil
+            }
+            let remaining = pauseEnd - now()
+            if remaining <= 0.005 { break }
+            await sleep(seconds: min(pollWait, remaining))
+            pollWait = min(0.06, pollWait * 1.5)
+        }
+        let rest = pauseEnd - now()
+        if rest > 0.005 { await sleep(seconds: rest) }
+        return await settledRead(until: until, initial: latest)
+    }
+
     /// How long `pressNow` reads for two reads in a row that agree.
     static let settleWindow = 2.0
 
@@ -2612,17 +3226,19 @@ final class Computer: @unchecked Sendable {
 
     /// The screen once two reads in a row agree, or the latest read when `until` comes first; nil when
     /// nothing could be read.
-    func settledRead(until: Double) async -> (all: [Element], foreground: Foreground)? {
+    func settledRead(until: Double, initial: (all: [Element], foreground: Foreground)? = nil) async -> (all: [Element], foreground: Foreground)? {
         func signature(_ elements: [Element]) -> String { elements.map { "\($0.key)\($0.stateMark)@\($0.frame.described)" }.joined(separator: ";") }
-        var latest: (all: [Element], foreground: Foreground)?
-        var last: String?
+        var latest: (all: [Element], foreground: Foreground)? = initial
+        var last: String? = initial.map { signature($0.all) }
+        var pollWait = config.quickRead() ? 0.04 : 0.15
         while until - now() > 0.3 {
             guard let tree = try? await runner.tree(timeout: min(config.readTimeout, until - now()), format: config.treeFormat) else { break }
             let sig = signature(tree.elements)
             latest = (tree.elements, tree.foreground)
             if sig == last { break }
             last = sig
-            await sleep(seconds: min(0.15, max(0, until - now() - 0.3)))
+            await sleep(seconds: min(pollWait, max(0, until - now() - 0.3)))
+            pollWait = min(0.15, pollWait * 1.5)
         }
         return latest
     }
@@ -2927,7 +3543,18 @@ final class Computer: @unchecked Sendable {
         case .path:
             // A path sends its own taps and keys, each held by these rules on the screen it lands on:
             // in a guarded app, in front or launched by the path, running it is input there.
-            let launched = (spec["steps"]?.array ?? spec.array ?? []).compactMap { $0["launch"].flatMap { $0.string ?? $0["bundle"]?.string } }
+            func pathLaunches(_ steps: [JSON]) -> [String] {
+                steps.flatMap { step -> [String] in
+                    if let branches = step["choose"]?.array {
+                        return branches.flatMap { branch -> [String] in
+                            if let sub = branch["steps"]?.array { return pathLaunches(sub) }
+                            return branch["launch"].flatMap { $0.string ?? $0["bundle"]?.string }.map { [$0] } ?? []
+                        }
+                    }
+                    return step["launch"].flatMap { $0.string ?? $0["bundle"]?.string }.map { [$0] } ?? []
+                }
+            }
+            let launched = pathLaunches(spec["steps"]?.array ?? spec.array ?? [])
             for bundle in [scan.front?.bundleID].compactMap({ $0 }) + launched where rules.guardedApps.contains(bundle) {
                 return "input in \(bundle == scan.front?.bundleID ? scan.front?.describe ?? bundle : bundle) (a path)"
             }
