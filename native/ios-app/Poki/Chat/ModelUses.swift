@@ -78,7 +78,7 @@ enum ProviderRef: Hashable, Identifiable {
             ModelUse.allCases.filter { use in
                 switch use {
                 case .chat: ModelAccounts.canChat(provider)
-                case .voice: provider == .openai || provider == .gemini
+                case .voice: provider == .openai
                 case .decision: AccountDecisions.canDecide(provider)
                 case .senses: false
                 }
@@ -88,12 +88,10 @@ enum ProviderRef: Hashable, Identifiable {
 
     /// Every provider on the page: Local first, always there, then the hosted ones set up, then each
     /// custom provider.
-    static var all: [ProviderRef] { all(storage: .live) }
-
-    static func all(storage: PokiStorage) -> [ProviderRef] {
+    static var all: [ProviderRef] {
         [.local]
-            + ModelProvider.allCases.filter { $0 != .custom && ModelAccounts.isSetUp($0, storage: storage) }.map(ProviderRef.account)
-            + CustomProviders.all(in: storage).map { .custom($0.id) }
+            + ModelProvider.allCases.filter { $0 != .custom && ModelAccounts.isSetUp($0) }.map(ProviderRef.account)
+            + CustomProviders.all.map { .custom($0.id) }
     }
 }
 
@@ -276,7 +274,6 @@ enum ModelPick: Hashable {
     case local(LocalModel)
     case account(ModelProvider, String)
     case voice(VoiceAccount, String)
-    case chatgptVoice
 }
 
 /// A provider's section in a picker.
@@ -296,76 +293,64 @@ enum ModelPicks {
     private static func split(_ choices: [ChatModelChoice], _ custom: CustomProvider, as pick: (String) -> ModelPick) -> [ModelGroup.Item] {
         choices.compactMap { choice in
             guard let parsed = CustomProviders.parse(choice.id), parsed.provider == custom.id else { return nil }
-            return ModelGroup.Item(name: choice.shortName, pick: pick(choice.id))
+            return ModelGroup.Item(name: parsed.model, pick: pick(choice.id))
         }
     }
 
     /// A use's sections, one per provider, each with the models ticked under it.
-    @MainActor static func groups(_ use: ModelUse, storage: PokiStorage = .live) -> [ModelGroup] {
+    @MainActor static func groups(_ use: ModelUse) -> [ModelGroup] {
         var groups: [ModelGroup] = []
         if use.local {
             let items = LocalModels.available(for: use).map { ModelGroup.Item(name: $0.name, pick: .local($0)) }
             if !items.isEmpty { groups.append(ModelGroup(id: "local", name: ProviderRef.local.name, items: items)) }
         }
         guard use.accounts else { return groups }
-        for ref in ProviderRef.all(storage: storage) {
+        for ref in ProviderRef.all {
             switch ref {
             case .local: continue
             case .account(let provider):
-                if use == .voice, provider == .chatgpt {
-                    guard CodexAccount.hasStoredCredential(service: storage.codexService, home: storage.codexHome) else { continue }
-                    groups.append(ModelGroup(id: ref.id, name: ref.name, items: [.init(name: ref.name, pick: .chatgptVoice)]))
-                    continue
-                }
                 guard ref.uses.contains(use) else { continue }
                 let items: [ModelGroup.Item]
                 switch use {
-                case .chat: items = ModelCatalog.available(provider, storage: storage).map { .init(name: $0.shortName, pick: .account(provider, $0.id)) }
-                case .voice:
-                    let voiceAccount: VoiceAccount = provider == .gemini ? .gemini : .openai
-                    items = ModelCatalog.voiceOffered(for: voiceAccount, storage: storage).map { .init(name: $0.name, pick: .voice(voiceAccount, $0.id)) }
-                case .decision: items = DecisionOffers.available(provider).map { .init(name: $0.shortName, pick: .account(provider, $0.id)) }
+                case .chat: items = ModelCatalog.available(provider).map { .init(name: $0.name, pick: .account(provider, $0.id)) }
+                case .voice: items = ModelCatalog.voiceOffered(for: .openai).map { .init(name: $0.name, pick: .voice(.openai, $0.id)) }
+                case .decision: items = DecisionOffers.available(provider).map { .init(name: $0.name, pick: .account(provider, $0.id)) }
                 case .senses: items = []
                 }
                 if !items.isEmpty { groups.append(ModelGroup(id: ref.id, name: ref.name, items: items)) }
             case .custom(let id):
-                guard let custom = CustomProviders.provider(id, storage: storage) else { continue }
+                guard let custom = CustomProviders.provider(id) else { continue }
                 let items: [ModelGroup.Item]
                 switch use {
-                case .chat: items = split(ModelCatalog.available(.custom, storage: storage), custom) { .account(.custom, $0) }
+                case .chat: items = split(ModelCatalog.available(.custom), custom) { .account(.custom, $0) }
                 case .voice:
                     // Only a service whose list has Realtime models, or that already runs live voice.
-                    let listed = !(storage.defaults.stringArray(forKey: "models.listed.voice.custom.\(id.uuidString)") ?? []).isEmpty
-                    items = listed || VoiceDirect.isOn(.custom(id), storage: storage)
-                        ? ModelCatalog.voiceOffered(for: .custom(id), storage: storage).map { .init(name: $0.name, pick: .voice(.custom(id), $0.id)) } : []
-                case .decision: items = []
+                    let listed = !(UserDefaults.standard.stringArray(forKey: "models.listed.voice.custom.\(id.uuidString)") ?? []).isEmpty
+                    items = listed || VoiceDirect.isOn(.custom(id))
+                        ? ModelCatalog.voiceOffered(for: .custom(id)).map { .init(name: $0.name, pick: .voice(.custom(id), $0.id)) } : []
+                case .decision: items = split(DecisionOffers.available(.custom), custom) { .account(.custom, $0) }
                 case .senses: items = []
                 }
-                if !items.isEmpty { groups.append(ModelGroup(id: ref.id, name: custom.displayName, items: items)) }
+                if !items.isEmpty { groups.append(ModelGroup(id: ref.id, name: ref.name, items: items)) }
             }
         }
         return groups
     }
 
     /// What a use runs on now.
-    @MainActor static func current(_ use: ModelUse, storage: PokiStorage = .live) -> ModelPick {
+    @MainActor static func current(_ use: ModelUse) -> ModelPick {
         switch use {
         case .chat:
-            return ModelKeys.hasUsableKey(in: storage) ? .account(ModelKeys.selectedProvider(in: storage), ModelKeys.selectedModel(in: storage)) : .off
+            return ModelKeys.hasUsableKey ? .account(ModelKeys.selectedProvider, ModelKeys.selectedModel) : .off
         case .voice:
-            if ModelAccounts.chatGPTVoiceStatus(storage: storage) == .active {
-                return .chatgptVoice
-            }
-            guard let account = VoiceDirect.account(in: storage) else { return .off }
-            return .voice(account, ModelCatalog.voiceModelID(for: account, storage: storage))
+            guard let account = VoiceDirect.account else { return .off }
+            return .voice(account, ModelCatalog.voiceModelID(for: account))
         case .decision:
             switch QuickFixes.choice {
             case .none: return .off
             case .apple: return .local(.apple)
             case .downloaded: return .local(.downloaded(BacktapeModel.shared.choice.id))
-            case .account:
-                guard let pick = QuickFixes.accountPick, AccountDecisions.canDecide(pick.provider) else { return .off }
-                return .account(pick.provider, pick.model)
+            case .account: return QuickFixes.accountPick.map { .account($0.provider, $0.model) } ?? .off
             }
         case .senses:
             return SensesLocalModel.current.map(ModelPick.local) ?? .off
@@ -373,22 +358,16 @@ enum ModelPicks {
     }
 
     /// Makes `pick` the model of `use`.
-    @MainActor static func pick(_ pick: ModelPick, for use: ModelUse, storage: PokiStorage = .live) {
+    @MainActor static func pick(_ pick: ModelPick, for use: ModelUse) {
         switch (use, pick) {
         case (.chat, .account(let provider, let id)):
-            ModelKeys.choose(provider, model: id, in: storage)
-            return
+            ModelKeys.selectedProvider = provider
+            ModelKeys.selectedModel = id
         case (.voice, .voice(let account, let id)):
-            ModelCatalog.setVoiceModelID(id, for: account, storage: storage)
-            VoiceDirect.set(account, on: true, explicit: true, storage: storage)
-            return
-        case (.voice, .chatgptVoice):
-            VoiceDirect.setRoutePreference(.chatgpt, in: storage)
-            return
+            ModelCatalog.setVoiceModelID(id, for: account)
+            VoiceDirect.set(account, on: true)
         case (.voice, .off):
-            if let account = VoiceDirect.account(in: storage) { VoiceDirect.set(account, on: false, storage: storage) }
-            VoiceDirect.setRoutePreference(.off, in: storage)
-            return
+            if let account = VoiceDirect.account { VoiceDirect.set(account, on: false) }
         case (.decision, .local(.apple)): QuickFixes.choice = .apple
         case (.decision, .local(.downloaded)): QuickFixes.choice = .downloaded
         case (.decision, .account(let provider, let id)): QuickFixes.pickAccount(provider, model: id)
@@ -405,66 +384,35 @@ enum ModelPicks {
         let pick = current(use)
         return groups(use).flatMap(\.items).first { $0.pick == pick }?.name
     }
-
-    /// The collapsed picker text for a use: the selected model's short name, appending its
-    /// provider's name only when another provider in the same picker offers an item with the same
-    /// short name.
-    @MainActor static func closedLabel(_ use: ModelUse, in groups: [ModelGroup]? = nil) -> (text: String, ambiguous: Bool)? {
-        let groups = groups ?? self.groups(use)
-        let pick = current(use)
-        guard let match = groups.lazy.compactMap({ group in
-            group.items.first(where: { $0.pick == pick }).map { (group: group, item: $0) }
-        }).first else { return nil }
-        let needle = match.item.name.lowercased()
-        let ambiguous = groups.contains { other in
-            other.id != match.group.id && other.items.contains { $0.name.lowercased() == needle }
-        }
-        let disambiguated = ambiguous && !match.group.name.isEmpty
-        return (disambiguated ? "\(match.item.name) (\(match.group.name))" : match.item.name, disambiguated)
-    }
 }
 
 /// A use's picker on the Models page: Off (where a use can be off) and each provider's ticked models
-/// in a section of its own. Closed rows append the account name when another provider in the same
-/// picker offers a model with the same short name; opened sections stay bare under their headers.
+/// in a section of its own.
 struct ModelUsePicker: View {
     var use: ModelUse
     /// The page's count of changes: a new pick or tick redraws the picker.
     var version: Int
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let _ = version
         let groups = ModelPicks.groups(use)
-        let fallback = AppLocalization.text(use == .chat ? LocalizedStringResource("No Model") : LocalizedStringResource("Off"))
-        let resolved = ModelPicks.closedLabel(use, in: groups)
-        let closedTitle = resolved?.text ?? fallback
-        let selection = Binding(get: { ModelPicks.current(use) }, set: { ModelPicks.pick($0, for: use) })
-        Picker(selection: selection) {
+        Picker(selection: Binding(get: { ModelPicks.current(use) }, set: { ModelPicks.pick($0, for: use) })) {
             if use != .chat || groups.isEmpty {
-                Text(verbatim: fallback).tag(ModelPick.off)
+                Text(use == .chat ? LocalizedStringKey("No Model") : LocalizedStringKey("Off")).tag(ModelPick.off)
             }
             ForEach(groups) { group in
                 Section {
                     ForEach(group.items) { Text(verbatim: $0.name).tag($0.pick) }
                 } header: {
-                    Text(verbatim: group.name)
-                        .settingsHeader()
-                        .accessibilityAddTraits(.isHeader)
+                    Group {
+                        Text(verbatim: group.name)
+                    }
+                    .settingsHeader()
                 }
             }
         } label: {
             SettingsLabel(use.title, systemImage: use.symbol)
-                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: false)
-        } currentValueLabel: {
-            Text(verbatim: closedTitle)
-                .lineLimit(1)
-                .truncationMode(resolved?.ambiguous == true ? .middle : .tail)
-                // The picker announces this as its value, so omit it from the button's name.
-                .accessibilityLabel("")
         }
         .pickerStyle(.menu)
-        .accessibilityValue(Text(verbatim: closedTitle))
         .accessibilityIdentifier("models.use.\(use.rawValue)")
     }
 }
@@ -494,10 +442,10 @@ struct ModelTickList: View {
             if use == .voice {
                 Section {
                     NavigationLink {
-                        LiveVoicePickerView(route: liveVoiceRoute)
+                        LiveVoicePickerView(route: .realtimeAPI)
                     } label: {
                         LabeledContent {
-                            Text(verbatim: VoiceCatalog.voice(for: liveVoiceRoute).displayName)
+                            Text(verbatim: VoiceCatalog.voice(for: .realtimeAPI).displayName)
                         } label: {
                             Text("Speaking Voice")
                         }
@@ -567,38 +515,31 @@ struct ModelTickList: View {
             return LocalModels.onPhone.map { Row(id: $0.id, name: $0.name, fast: false, on: LocalModels.isOffered($0, for: use)) }
         case (.account(let p), .chat):
             let on = ModelCatalog.enabled(p)
-            return ModelCatalog.all(p).map { Row(id: $0.id, name: $0.shortName, fast: ModelCatalog.fast($0.id), on: on.contains($0.id)) }
+            return ModelCatalog.all(p).map { Row(id: $0.id, name: $0.name, fast: ModelCatalog.fast($0.id), on: on.contains($0.id)) }
         case (.custom(let id), .chat):
             let on = ModelCatalog.enabled(.custom)
-            return ModelCatalog.all(custom: id).map { Row(id: $0.id, name: $0.shortName, fast: ModelCatalog.fast($0.id), on: on.contains($0.id)) }
+            return ModelCatalog.all(custom: id).map { Row(id: $0.id, name: CustomProviders.parse($0.id)?.model ?? $0.name, fast: ModelCatalog.fast($0.id), on: on.contains($0.id)) }
         case (.account, .voice), (.custom, .voice):
             let account = voiceAccount
             let on = ModelCatalog.voiceOn(for: account)
             return ModelCatalog.voiceChoices(for: account).map { Row(id: $0.id, name: $0.name, fast: false, on: on.contains($0.id)) }
         case (.account(let p), .decision):
             let on = DecisionOffers.offered(p)
-            return AccountDecisions.models(p).map { Row(id: $0.id, name: $0.shortName, fast: ModelCatalog.fast($0.id), on: on.contains($0.id)) }
+            return AccountDecisions.models(p).map { Row(id: $0.id, name: $0.name, fast: ModelCatalog.fast($0.id), on: on.contains($0.id)) }
         case (.custom(let id), .decision):
             let on = DecisionOffers.offered(.custom)
             return AccountDecisions.models(.custom).compactMap { choice in
                 guard let parsed = CustomProviders.parse(choice.id), parsed.provider == id else { return nil }
-                return Row(id: choice.id, name: choice.shortName, fast: ModelCatalog.fast(parsed.model), on: on.contains(choice.id))
+                return Row(id: choice.id, name: parsed.model, fast: ModelCatalog.fast(parsed.model), on: on.contains(choice.id))
             }
         default:
             return []
         }
     }
 
-    private var liveVoiceRoute: LiveVoiceRoute {
-        provider == .account(.gemini) ? .gemini : .realtimeAPI
-    }
-
     private var voiceAccount: VoiceAccount {
-        switch provider {
-        case .custom(let id): return .custom(id)
-        case .account(.gemini): return .gemini
-        default: return .openai
-        }
+        if case .custom(let id) = provider { return .custom(id) }
+        return .openai
     }
 
     private func toggle(_ row: Row) {
@@ -653,12 +594,7 @@ struct ModelTickList: View {
     private var footer: String {
         switch use {
         case .chat: AppLocalization.text(LocalizedStringResource("Ticked models are offered under Chat on the Models page and on Poki’s card. Fast models without long thinking answer quickest on the phone."))
-        case .voice:
-            if provider == .account(.gemini) {
-                AppLocalization.text(LocalizedStringResource("Ticked models are offered under Voice on the Models page. Live voice connects directly to Gemini Live."))
-            } else {
-                AppLocalization.text(LocalizedStringResource("Ticked models are offered under Voice on the Models page. Live voice needs the Realtime API."))
-            }
+        case .voice: AppLocalization.text(LocalizedStringResource("Ticked models are offered under Voice on the Models page. Live voice needs the Realtime API."))
         case .decision: AppLocalization.text(LocalizedStringResource("Ticked models are offered under Decisions on the Models page. A small, fast model works best."))
         case .senses: AppLocalization.text(LocalizedStringResource("Ticked models are offered under Senses on the Models page. Senses only runs on this iPhone."))
         }

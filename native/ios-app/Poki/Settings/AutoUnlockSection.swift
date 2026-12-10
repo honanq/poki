@@ -4,7 +4,6 @@ struct AutoUnlockSection: View {
     let setting: AutoUnlock
     let canEnable: Bool
     @Binding var showsPasscode: Bool
-    @ObservedObject private var lock = HistoryLock.shared
 
     var body: some View {
         Section {
@@ -14,18 +13,7 @@ struct AutoUnlockSection: View {
             .accessibilityIdentifier("autoUnlock.toggle")
             .disabled(!canEnable && !setting.enabled)
             if canEnable && setting.enabled {
-                Button { askThenShowForm() } label: {
-                    HStack {
-                        Text("Update Passcode")
-                        Spacer()
-                        Image(systemName: lock.biometricsSymbol)
-                            .font(.body)
-                            .foregroundStyle(Color(.secondaryLabel))
-                            .accessibilityHidden(true)
-                    }
-                    .contentShape(.rect)
-                }
-                .accessibilityIdentifier("autoUnlock.updatePasscode")
+                Button("Update Passcode") { askThenShowForm() }
             }
             if setting.deletionFailed {
                 Button("Delete Saved Passcode", role: .destructive) { change(false) }
@@ -37,11 +25,9 @@ struct AutoUnlockSection: View {
                 Text("After restarting your iPhone, unlock it once yourself before Poki can unlock it automatically.")
                 if setting.deletionFailed {
                     Text("Poki couldn’t delete the saved passcode. Try again to turn off Automatic Unlock.")
-                        .foregroundStyle(Tint.amberInk)
                 }
                 if setting.needsPasscode && setting.enabled {
                     Text("Poki could not confirm the unlock. Unlock your iPhone manually and check your saved passcode.")
-                        .foregroundStyle(Tint.amberInk)
                 }
             }
             .settingsFooter()
@@ -84,10 +70,9 @@ struct AutoUnlockPasscodeForm: View {
                         .accessibilityIdentifier("autoUnlock.passcode")
                 } footer: {
                     Text("Enter your iPhone passcode as you type it on the lock screen, numbers or letters. Poki uses it only there.")
-                        .settingsFooter()
                 }
             }
-            .navigationTitle(AppLocalization.text("Automatic Unlock"))
+            .navigationTitle("Automatic Unlock")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

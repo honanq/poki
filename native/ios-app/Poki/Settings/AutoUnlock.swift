@@ -1,12 +1,10 @@
 import Foundation
 import Observation
 import os
-import PokiCore
 
 @MainActor @Observable
 final class AutoUnlock {
     enum SettingsError: Error { case invalidPasscode }
-    enum Session { case current, temporary, beforeTask }
 
     private static let account = "device-unlock.passcode.v1"
     private static let enabledKey = "deviceUnlock.enabled"
@@ -20,9 +18,6 @@ final class AutoUnlock {
     }
     @ObservationIgnored private var attempt: OSAllocatedUnfairLock<Bool>?
     @ObservationIgnored private var configurationVersion: UInt64 = 0
-    var isAttempting: Bool { attempt != nil }
-
-    func cancelAttempt() { attempt?.withLock { $0 = false } }
 
     /// Any passcode iOS allows (the owner, Nov 21 2026): 4 or 6 digits, a custom numeric code of any
     /// length, or an alphanumeric one. Only line breaks and other control characters are refused, since
@@ -34,7 +29,7 @@ final class AutoUnlock {
     func save(_ passcode: String) throws {
         guard Self.accepts(passcode) else { throw SettingsError.invalidPasscode }
         try Keychain.write(Data(passcode.utf8), account: Self.account)
-        cancelAttempt()
+        attempt?.withLock { $0 = false }
         configurationVersion &+= 1
         resetAttempt()
         deletionFailed = false
@@ -43,7 +38,7 @@ final class AutoUnlock {
     }
 
     func disable() throws {
-        cancelAttempt()
+        attempt?.withLock { $0 = false }
         do {
             try Keychain.remove(Self.account)
         } catch {
@@ -62,20 +57,11 @@ final class AutoUnlock {
         UserDefaults.standard.removeObject(forKey: Self.retryKey)
     }
 
-    func unlock(using automation: InProcessAutomation, session: Session, timeout: TimeInterval) async -> AutoUnlockOutcome {
-        guard enabled else { return skip("the setting is off") }
-        guard !needsPasscode else { return fail("the owner needs to update the saved passcode") }
-        guard !isAttempting, !PhoneOperationCancellation.stopped, timeout > 0 else {
-            return fail("another attempt is in progress or the request ended")
-        }
-        guard let data = try? Keychain.read(Self.account),
-              let passcode = String(data: data, encoding: .utf8), Self.accepts(passcode) else {
-            return fail("the saved passcode is unavailable")
-        }
-        AppLog.shared.add("auto-unlock", "attempt started")
+    func unlock(using automation: InProcessAutomation, opensSession: Bool, timeout: TimeInterval) async -> Bool {
+        guard enabled, !needsPasscode, attempt == nil, !Task.isCancelled, timeout > 0,
+              let data = try? Keychain.read(Self.account),
+              let passcode = String(data: data, encoding: .utf8), Self.accepts(passcode) else { return false }
         let allowed = OSAllocatedUnfairLock(initialState: true)
-        let stopped = PhoneOperationCancellation.stopCheck()
-        let maySubmit: @Sendable () -> Bool = { !stopped() && allowed.withLock { $0 } }
         let version = configurationVersion
         attempt = allowed
         // Losing the app in the middle of entry must not cause another automatic attempt on launch.
@@ -85,23 +71,15 @@ final class AutoUnlock {
                 DispatchQueue.global(qos: .userInitiated).async {
                     let start = ProcessInfo.processInfo.systemUptime
                     let result: PKUnlockResult = {
-                        guard maySubmit() else { return .unavailable }
-                        var openedSession = false
-                        var outcome: PKUnlockResult = .unavailable
-                        defer {
-                            if session == .temporary || (session == .beforeTask && openedSession && (outcome != .unlocked || !maySubmit())) {
-                                _ = automation.close()
-                            }
-                        }
-                        if session != .current {
+                        guard allowed.withLock({ $0 }) else { return .unavailable }
+                        defer { if opensSession { _ = automation.close() } }
+                        if opensSession {
                             let ready = InProcessWDA.openThroughGate { ["ok": automation.prepareForUnlock()] }
                             guard ready["ok"] as? Bool == true else { return .unavailable }
-                            openedSession = true
                         }
                         let remaining = timeout - (ProcessInfo.processInfo.systemUptime - start)
                         guard remaining > 0 else { return .unavailable }
-                        outcome = automation.submitUnlockPasscode(passcode, timeout: remaining, allowed: maySubmit)
-                        return outcome
+                        return automation.submitUnlockPasscode(passcode, timeout: remaining) { allowed.withLock { $0 } }
                     }()
                     continuation.resume(returning: result)
                 }
@@ -124,16 +102,6 @@ final class AutoUnlock {
             needsPasscode = result == .submissionUnconfirmed || result == .submissionIncomplete
             UserDefaults.standard.set(needsPasscode, forKey: Self.retryKey)
         }
-        return result == .unlocked && !PhoneOperationCancellation.stopped ? .unlocked : .failed
-    }
-
-    private func skip(_ reason: String) -> AutoUnlockOutcome {
-        AppLog.shared.add("auto-unlock", "attempt skipped: \(reason)")
-        return .skipped
-    }
-
-    private func fail(_ reason: String) -> AutoUnlockOutcome {
-        AppLog.shared.add("auto-unlock", "attempt not started: \(reason)")
-        return .failed
+        return result == .unlocked && !Task.isCancelled
     }
 }
