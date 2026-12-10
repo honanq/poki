@@ -7,11 +7,14 @@ enum LiveVoiceRoute: String, CaseIterable, Hashable, Sendable {
     case realtimeAPI
     /// ChatGPT account direct live voice via `CodexVoice` (`codex-rs` realtime v3).
     case chatgpt
+    /// Gemini Live via WebSocket (Google AI Studio API key).
+    case gemini
 
     var defaultVoice: LiveVoiceOption {
         switch self {
         case .realtimeAPI: .marin
         case .chatgpt: .cove
+        case .gemini: .puck
         }
     }
 
@@ -24,6 +27,7 @@ enum LiveVoiceRoute: String, CaseIterable, Hashable, Sendable {
         switch self {
         case .realtimeAPI: "voice.speaker"
         case .chatgpt: "voice.speaker.chatgpt"
+        case .gemini: "voice.speaker.gemini"
         }
     }
 }
@@ -53,6 +57,13 @@ enum LiveVoiceOption: String, CaseIterable, Identifiable, Hashable, Sendable {
     case arbor
     case sol
 
+    // Gemini Live voices (Google AI Studio).
+    case puck
+    case charon
+    case kore
+    case fenrir
+    case aoede
+
     private struct Spec {
         let route: LiveVoiceRoute
         let name: LocalizedStringResource
@@ -80,6 +91,22 @@ enum LiveVoiceOption: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .breeze: Spec(route: .chatgpt, name: "Breeze", personality: "Animated and earnest")
         case .arbor: Spec(route: .chatgpt, name: "Arbor", personality: "Easygoing and versatile")
         case .sol: Spec(route: .chatgpt, name: "Sol", personality: "Savvy and relaxed")
+        case .puck: Spec(route: .gemini, name: "Puck", personality: "Bright and lively")
+        case .charon: Spec(route: .gemini, name: "Charon", personality: "Steady and grounded")
+        case .kore: Spec(route: .gemini, name: "Kore", personality: "Warm and approachable")
+        case .fenrir: Spec(route: .gemini, name: "Fenrir", personality: "Bold and confident")
+        case .aoede: Spec(route: .gemini, name: "Aoede", personality: "Smooth and articulate")
+        }
+    }
+
+    var apiName: String {
+        switch self {
+        case .puck: "Puck"
+        case .charon: "Charon"
+        case .kore: "Kore"
+        case .fenrir: "Fenrir"
+        case .aoede: "Aoede"
+        default: rawValue
         }
     }
 
