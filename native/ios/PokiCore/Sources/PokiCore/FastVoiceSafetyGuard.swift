@@ -299,7 +299,17 @@ public enum FastVoiceSafetyGuard {
         return (nums[0], nums[1])
     }
 
-    private static let homeIndicator = TopSafeAreaGeometry(topInset: 0, hasDynamicIsland: false, bottomInset: 34)
+    private struct HomeIndicatorGeometry {
+        let bottomInset: Double
+        func bottomSafeLimit(on screen: ScreenSize) -> Double? {
+            guard bottomInset > 0, screen.width > 0, screen.height >= 400,
+                  screen.height > screen.width, screen.width < 1000,
+                  bottomInset < screen.height * 0.25 else { return nil }
+            return screen.height - bottomInset
+        }
+    }
+
+    private static let homeIndicator = HomeIndicatorGeometry(bottomInset: 34)
 
     private static let navigationLabels: Set<String> = [
         "首页", "首頁", "主页", "主頁", "市集", "商城", "发现", "發現", "关注", "關注", "朋友",
