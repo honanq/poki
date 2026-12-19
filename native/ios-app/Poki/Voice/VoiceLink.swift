@@ -111,6 +111,14 @@ final class VoiceLink: NSObject, VoiceConnection, RTCPeerConnectionDelegate, RTC
         }
     }
 
+    @MainActor
+    static func deactivateAudioSessionIfActive() throws {
+        let session = RTCAudioSession.sharedInstance()
+        guard session.isActive else { return }
+        deactivateAudioSession()
+        guard !session.isActive else { throw VoiceError.noWebRTC }
+    }
+
     @MainActor func startOpeningCapture(session: Int) throws -> OpeningVoiceCapture? {
         let audio = OpeningVoiceAudio(session: session)
         try audio.startCapture()

@@ -941,7 +941,8 @@ final class FastVoiceActions {
             || slug.hasPrefix("gemini-3.5-flash") || slug.hasPrefix("gemini-2.5-flash") {
             return .minimal
         }
-        return VoiceLocalExecutor.preferredThinkingLevel(for: model)
+        // The iOS 17 baseline defaults reasoning-capable models to low effort.
+        return .low
     }
 
     /// Applies fast no-thinking payload normalization for OpenAI / Codex Responses models, sticky

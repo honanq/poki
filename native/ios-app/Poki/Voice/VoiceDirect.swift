@@ -367,6 +367,12 @@ struct OpeningSpeech {
         }
     }
 
+    static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+        }
+    }
+
     static let system = OpeningSpeech(
         authorizationStatus: { SFSpeechRecognizer.authorizationStatus() },
         requestAuthorization: {

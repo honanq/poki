@@ -743,8 +743,13 @@ public final class PokiCore: @unchecked Sendable {
         public let replayedSkills: [String]
         public let numberedScreen: NumberedScreen?
         public let offeredMemories: [MemoryNote]
-        public let readApp: String?
-        public init(text: String, jpeg: Data?, isError: Bool, splitView: SplitViewRead? = nil, splitViewNeedsRead: Bool = false, screen: String? = nil, waitingForOwner: Bool = false, automationAuthorizationDeclined: Bool = false, replayedSkills: [String] = [], numberedScreen: NumberedScreen? = nil, offeredMemories: [MemoryNote] = [], readApp: String? = nil) {
+    public var readApp: String?
+    /// iOS 17 compatibility defaults for optional Fast Voice diagnostics.
+    public var manualUnlockRequired: Bool { waitingForOwner }
+    public var actionFinishedAt: Date? { nil }
+    public var actionFinishedUptime: Double? { nil }
+    public var pictureQuality: Double? { nil }
+    public init(text: String, jpeg: Data?, isError: Bool, splitView: SplitViewRead? = nil, splitViewNeedsRead: Bool = false, screen: String? = nil, waitingForOwner: Bool = false, automationAuthorizationDeclined: Bool = false, replayedSkills: [String] = [], numberedScreen: NumberedScreen? = nil, offeredMemories: [MemoryNote] = [], readApp: String? = nil) {
             self.text = text; self.jpeg = jpeg; self.isError = isError; self.splitView = splitView
             self.splitViewNeedsRead = splitViewNeedsRead; self.screen = screen; self.waitingForOwner = waitingForOwner
             self.automationAuthorizationDeclined = automationAuthorizationDeclined
